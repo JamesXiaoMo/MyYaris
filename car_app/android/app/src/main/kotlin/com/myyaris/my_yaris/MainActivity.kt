@@ -697,6 +697,21 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOICE_ASSIST ||
+            keyCode == android.view.KeyEvent.KEYCODE_ASSIST
+        ) {
+            runOnUiThread {
+                try {
+                    voiceMethodChannel?.invokeMethod("onHardwareVoiceTrigger", null)
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() {
         NavitimeAccessibilityService.onSnapshotUpdated = null
         try {

@@ -58,14 +58,15 @@ class CarVoiceAssistantService extends ChangeNotifier {
       MethodChannel('com.myyaris.my_yaris/voice');
   static const MethodChannel _locationChannel =
       MethodChannel('com.myyaris.my_yaris/location');
-  static const String _prefWakeWordEnabled = 'myyaris_wake_word_enabled';
+  // v2 key resets previous default-true installations to OFF so CarPlay media audio & steering wheel keys work cleanly
+  static const String _prefWakeWordEnabled = 'myyaris_wake_word_enabled_v2';
   static const String _prefStartupBriefingEnabled = 'myyaris_startup_briefing_enabled';
   static const String _prefLastBriefingMs = 'myyaris_last_briefing_ms';
 
   IStorageService? _storage;
   bool _wakeWordInitialized = false;
   bool _briefingScheduled = false;
-  final ValueNotifier<bool> wakeWordEnabledNotifier = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> wakeWordEnabledNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> wakeWordListeningNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> startupBriefingEnabledNotifier = ValueNotifier<bool>(true);
   String? _wakeWordNote;
@@ -103,7 +104,7 @@ class CarVoiceAssistantService extends ChangeNotifier {
     _voiceChannel.setMethodCallHandler(_handleNativeVoiceCall);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final saved = prefs.getBool(_prefWakeWordEnabled) ?? true;
+      final saved = prefs.getBool(_prefWakeWordEnabled) ?? false;
       wakeWordEnabledNotifier.value = saved;
       startupBriefingEnabledNotifier.value =
           prefs.getBool(_prefStartupBriefingEnabled) ?? true;
@@ -239,6 +240,15 @@ class CarVoiceAssistantService extends ChangeNotifier {
         }
         wakeWordListeningNotifier.value = false;
         unawaited(_startRecording(storage, autoStopOnSilence: true));
+        return;
+      case 'onHardwareVoiceTrigger':
+        final storage = _storage;
+        if (storage == null || isBusy) return;
+        if (isRecording) {
+          unawaited(_stopAndSubmit(storage));
+        } else {
+          unawaited(_startRecording(storage, autoStopOnSilence: true));
+        }
         return;
       case 'onAutoRecordingComplete':
         if (_state != VoiceAssistantState.recording) return;

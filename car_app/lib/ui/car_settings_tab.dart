@@ -794,7 +794,7 @@ class _CarSettingsTabState extends State<CarSettingsTab> {
                                             final enabled = voiceSvc.wakeWordEnabled;
                                             final listening = voiceSvc.wakeWordListening;
                                             final statusLabel = !enabled
-                                                ? '已关闭'
+                                                ? '默认关闭 · 不占音轨'
                                                 : (listening ? '离线监听中' : (voiceSvc.wakeWordNote ?? '待就绪'));
                                             return Column(
                                               children: [
