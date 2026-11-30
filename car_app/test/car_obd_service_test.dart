@@ -432,4 +432,36 @@ void main() {
       expect(obd.canBusReadyNotifier.value, isFalse);
     });
   });
+
+  group('Stationary (0 km/h) Fuel Filter Tests', () {
+    test('ignores moving samples (> 0.5 km/h) and updates cleanly at 0 km/h', () {
+      final obd = CarObdService();
+      obd.resetFuelFilterState();
+
+      // Moving sample before baseline -> ignored (returns null)
+      expect(obd.smoothStationaryFuelLiters(18.0, speedKmh: 45.0), isNull);
+
+      // First stationary 0 km/h sample locks baseline
+      expect(obd.smoothStationaryFuelLiters(20.0, speedKmh: 0.0), closeTo(20.0, 0.01));
+
+      // Moving slosh samples (both up and down) are strictly ignored
+      expect(obd.smoothStationaryFuelLiters(14.0, speedKmh: 30.0), closeTo(20.0, 0.01));
+      expect(obd.smoothStationaryFuelLiters(26.0, speedKmh: 60.0), closeTo(20.0, 0.01));
+      expect(obd.smoothStationaryFuelLiters(19.0, speedKmh: 1.0), closeTo(20.0, 0.01));
+
+      // Genuine stationary drop at 0 km/h updates smoothly
+      final afterStop = obd.smoothStationaryFuelLiters(19.0, speedKmh: 0.0);
+      expect(afterStop, isNotNull);
+      expect(afterStop!, lessThan(20.0));
+      expect(afterStop, greaterThan(18.9));
+
+      // Confirmed refuel at 0 km/h (+10L on 2 consecutive stationary reads) fast-tracks
+      final firstJump = obd.smoothStationaryFuelLiters(30.0, speedKmh: 0.0);
+      expect(firstJump, closeTo(afterStop, 0.01)); // waits for 2nd confirm
+      final confirmedRefuel = obd.smoothStationaryFuelLiters(30.0, speedKmh: 0.0);
+      expect(confirmedRefuel, closeTo(30.0, 0.01));
+
+      obd.resetFuelFilterState();
+    });
+  });
 }

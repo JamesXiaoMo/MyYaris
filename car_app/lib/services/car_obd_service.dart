@@ -754,27 +754,34 @@ class CarObdService {
   final List<double> _fuelSampleWindow = <double>[];
   double? _smoothedFuelLiters;
   int _refuelJumpConfirmCount = 0;
+  DateTime? _stationarySince;
 
-  /// Applies Toyota-style fuel tank damping: rejects isolated slosh/sensor glitches (>4L sudden drop),
-  /// computes a 7-sample sliding median, and smooths with slow EMA (fast-tracking confirmed refuels).
-  double _smoothFuelLiters(double rawLiters, {double? speedKmh}) {
-    final clamped = rawLiters.clamp(0.0, 36.0);
+  /// Only accepts fuel level samples when the vehicle is stationary (`0 km/h`, `<= 0.5 km/h`)
+  /// so tank float slosh during acceleration, braking, cornering, and hills never pollutes fuel data.
+  /// While stationary, applies a 5-sample sliding median + gentle EMA, and fast-tracks confirmed refuels.
+  double? smoothStationaryFuelLiters(double rawLiters, {double? speedKmh}) {
     final prev = _smoothedFuelLiters;
+    // Strictly ignore any reading taken while moving (> 0.5 km/h)
+    if (speedKmh != null && speedKmh > 0.5) {
+      return prev;
+    }
+
+    final clamped = rawLiters.clamp(0.0, 36.0);
     if (prev == null) {
       _fuelSampleWindow
         ..clear()
         ..add(clamped);
-      _smoothedFuelLiters = clamped;
-      return clamped;
+      _smoothedFuelLiters = double.parse(clamped.toStringAsFixed(2));
+      return _smoothedFuelLiters;
     }
 
     final delta = clamped - prev;
-    // Reject single-frame sudden drop > 4.0L (>11% of 36L tank) — impossible in 15 seconds
+    // Reject single-frame sudden drop > 4.0L (>11% of 36L tank)
     if (delta < -4.0) {
       return prev;
     }
-    // Detect genuine refueling (+4.0L or more while nearly stationary, confirmed on 2 consecutive reads)
-    if (delta >= 4.0 && (speedKmh == null || speedKmh <= 5.0)) {
+    // Detect genuine refueling (+4.0L or more at 0 km/h, confirmed on 2 consecutive stationary reads)
+    if (delta >= 4.0) {
       _refuelJumpConfirmCount++;
       if (_refuelJumpConfirmCount < 2) {
         return prev;
@@ -783,25 +790,31 @@ class CarObdService {
       _fuelSampleWindow
         ..clear()
         ..add(clamped);
-      _smoothedFuelLiters = clamped;
-      return clamped;
+      _smoothedFuelLiters = double.parse(clamped.toStringAsFixed(2));
+      return _smoothedFuelLiters;
     }
     _refuelJumpConfirmCount = 0;
 
-    // Ignore large upward slosh (>4L) while driving at speed
-    if (delta > 4.0 && speedKmh != null && speedKmh > 5.0) {
-      return prev;
-    }
-
     _fuelSampleWindow.add(clamped);
-    if (_fuelSampleWindow.length > 7) {
+    if (_fuelSampleWindow.length > 5) {
       _fuelSampleWindow.removeAt(0);
     }
     final sorted = List<double>.from(_fuelSampleWindow)..sort();
-    final med = sorted[sorted.length ~/ 2];
-    final next = prev * 0.78 + med * 0.22;
+    final mid = sorted.length ~/ 2;
+    final med = sorted.length.isOdd
+        ? sorted[mid]
+        : (sorted[mid - 1] + sorted[mid]) / 2.0;
+    final next = prev * 0.65 + med * 0.35;
     _smoothedFuelLiters = double.parse(next.toStringAsFixed(2));
-    return _smoothedFuelLiters!;
+    return _smoothedFuelLiters;
+  }
+
+  /// Resets stationary fuel filter state (for testing or fresh connection).
+  void resetFuelFilterState() {
+    _fuelSampleWindow.clear();
+    _smoothedFuelLiters = null;
+    _refuelJumpConfirmCount = 0;
+    _stationarySince = null;
   }
 
   double? _recordSpeedForTrip(double? speedKmh, DateTime now) {
@@ -836,6 +849,13 @@ class CarObdService {
         : null;
 
     final now = DateTime.now();
+    if (speed != null) {
+      if (speed <= 0.5) {
+        _stationarySince ??= now;
+      } else {
+        _stationarySince = null;
+      }
+    }
     final integratedTrip = _recordSpeedForTrip(speed, now);
 
     double? fuelRateLh;
@@ -868,42 +888,58 @@ class CarObdService {
   Future<void> _queryStandardEngineSlowTier() async {
     final throttle = _parsePercent(await sendRawCommand('0111'));
     final load = _parsePercent(await sendRawCommand('0104'));
-    double? fuelPct = _parsePercent(await sendRawCommand('012F'));
-    double? fuelLiters = fuelPct != null ? (fuelPct / 100.0) * 36.0 : null;
 
-    // 丰田 TNGA Yaris Hybrid 发动机 ECU 通常不应答标准 012F，油量传感器在组合仪表 ECU (7C0 -> 7C8)
-    // 必须显式设置 ATCRA7C8 接收过滤器，避免 ELM327 丢弃 7C8 响应；读完立即恢复 ATCRA + ATSH7DF
-    if (fuelPct == null) {
-      String r2129 = '';
-      String r221022 = '';
-      try {
-        await sendRawCommand('ATSH7C0');
-        await sendRawCommand('ATCRA7C8');
-        r2129 = await sendRawCommand('2129', timeout: const Duration(milliseconds: 1200));
-        double? meterLiters = _parseToyotaMeter2129Liters(r2129);
-        if (meterLiters == null) {
-          r221022 = await sendRawCommand('221022', timeout: const Duration(milliseconds: 1200));
-          meterLiters = _parseToyotaMeter221022Liters(r221022);
+    // 仅在 0 km/h 静止状态下采集油量（避免行驶中加减速/转弯/坡道导致的浮子晃动污染油量）
+    final currentSpeed = telemetryNotifier.value.speedKmh;
+    final isStationary = currentSpeed != null && currentSpeed <= 0.5;
+    final settledStationary = isStationary &&
+        (_stationarySince == null ||
+            DateTime.now().difference(_stationarySince!).inMilliseconds >= 2000);
+    final shouldSampleFuel =
+        settledStationary || (_smoothedFuelLiters == null && currentSpeed == null);
+
+    double? fuelPct;
+    double? fuelLiters;
+    if (shouldSampleFuel) {
+      fuelPct = _parsePercent(await sendRawCommand('012F'));
+      fuelLiters = fuelPct != null ? (fuelPct / 100.0) * 36.0 : null;
+
+      // 丰田 TNGA Yaris Hybrid 发动机 ECU 通常不应答标准 012F，油量传感器在组合仪表 ECU (7C0 -> 7C8)
+      // 必须显式设置 ATCRA7C8 接收过滤器，避免 ELM327 丢弃 7C8 响应；读完立即恢复 ATCRA + ATSH7DF
+      if (fuelPct == null) {
+        String r2129 = '';
+        String r221022 = '';
+        try {
+          await sendRawCommand('ATSH7C0');
+          await sendRawCommand('ATCRA7C8');
+          r2129 = await sendRawCommand('2129', timeout: const Duration(milliseconds: 1200));
+          double? meterLiters = _parseToyotaMeter2129Liters(r2129);
+          if (meterLiters == null) {
+            r221022 = await sendRawCommand('221022', timeout: const Duration(milliseconds: 1200));
+            meterLiters = _parseToyotaMeter221022Liters(r221022);
+          }
+          if (meterLiters != null) {
+            fuelLiters = meterLiters;
+          } else if (!_loggedFuelProbeRaw) {
+            _loggedFuelProbeRaw = true;
+            log('⛽ 仪表油量原始应答: 2129=[$r2129] | 221022=[$r221022]');
+          }
+        } catch (_) {
+        } finally {
+          await sendRawCommand('ATCRA');
+          await sendRawCommand('ATSH7DF');
         }
-        if (meterLiters != null) {
-          fuelLiters = meterLiters;
-        } else if (!_loggedFuelProbeRaw) {
-          _loggedFuelProbeRaw = true;
-          log('⛽ 仪表油量原始应答: 2129=[$r2129] | 221022=[$r221022]');
-        }
-      } catch (_) {
-      } finally {
-        await sendRawCommand('ATCRA');
-        await sendRawCommand('ATSH7DF');
       }
-    }
 
-    if (fuelLiters != null) {
-      fuelLiters = _smoothFuelLiters(
-        fuelLiters,
-        speedKmh: telemetryNotifier.value.speedKmh,
-      );
-      fuelPct = (fuelLiters / 36.0 * 100.0).clamp(0.0, 100.0);
+      if (fuelLiters != null) {
+        fuelLiters = smoothStationaryFuelLiters(
+          fuelLiters,
+          speedKmh: telemetryNotifier.value.speedKmh,
+        );
+        fuelPct = fuelLiters != null
+            ? (fuelLiters / 36.0 * 100.0).clamp(0.0, 100.0)
+            : null;
+      }
     }
 
     final ambient = _parseStandardTemp(await sendRawCommand('0146'));
