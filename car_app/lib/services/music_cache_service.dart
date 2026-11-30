@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -58,8 +60,11 @@ class MusicCacheService {
   bool _initialized = false;
   bool _hasOverrideDir = false;
 
-  // Guard concurrent downloads of the same song
+  // Guard concurrent downloads of the same song / cover / lyric
   final Set<int> _inFlightSongs = {};
+  final Set<int> _inFlightCovers = {};
+  final Set<int> _inFlightLyrics = {};
+  final ValueNotifier<int> coverCacheVersionNotifier = ValueNotifier(0);
   bool _batchStopRequested = false;
 
   @visibleForTesting
@@ -184,6 +189,208 @@ class MusicCacheService {
       } catch (_) {}
     }
     return null;
+  }
+
+  /// Returns a validated local album cover image if cached on SD card / local cache.
+  File? getCachedCoverFile(int songId) {
+    if (songId <= 0) return null;
+    final dirs = _allCacheDirs.isNotEmpty
+        ? _allCacheDirs
+        : (_cacheDir != null ? [_cacheDir!] : const <Directory>[]);
+    for (final dir in dirs) {
+      final file = File('${dir.path}/song_$songId.cover.jpg');
+      try {
+        if (file.existsSync() && file.lengthSync() >= 256) {
+          return file;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Returns locally cached LRC & optional translated lyrics for [songId], or null if not cached.
+  ({String lrc, String? tlyric})? getCachedLyrics(int songId) {
+    if (songId <= 0) return null;
+    final dirs = _allCacheDirs.isNotEmpty
+        ? _allCacheDirs
+        : (_cacheDir != null ? [_cacheDir!] : const <Directory>[]);
+    for (final dir in dirs) {
+      final file = File('${dir.path}/song_$songId.lrc.json');
+      try {
+        if (file.existsSync() && file.lengthSync() > 2) {
+          final raw = file.readAsStringSync();
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            final lrc = (decoded['lrc'] ?? '').toString();
+            final tlyricRaw = decoded['tlyric']?.toString();
+            final tlyric =
+                (tlyricRaw != null && tlyricRaw.trim().isNotEmpty) ? tlyricRaw : null;
+            return (lrc: lrc, tlyric: tlyric);
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Downloads and atomically caches album cover image for [songId] onto SD card.
+  Future<File?> downloadAndCacheCover({
+    required int songId,
+    required String coverUrl,
+  }) async {
+    if (songId <= 0) return null;
+    final existing = getCachedCoverFile(songId);
+    if (existing != null) return existing;
+    var url = coverUrl.trim();
+    if (url.isEmpty) return null;
+    if (url.startsWith('http://') && url.contains('music.126.net')) {
+      url = 'https://${url.substring('http://'.length)}';
+    }
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+
+    if (!_initialized) await init();
+    final dir = _cacheDir;
+    if (dir == null) return null;
+    if (_inFlightCovers.contains(songId)) return null;
+    _inFlightCovers.add(songId);
+
+    final finalFile = File('${dir.path}/song_$songId.cover.jpg');
+    final tmpFile = File('${dir.path}/song_$songId.cover.tmp');
+    final httpClient = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await httpClient.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 8));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final bytesBuilder = BytesBuilder(copy: false);
+      int total = 0;
+      await for (final chunk in resp) {
+        total += chunk.length;
+        if (total > 5 * 1024 * 1024) {
+          return null;
+        }
+        bytesBuilder.add(chunk);
+      }
+      final bytes = bytesBuilder.takeBytes();
+      if (bytes.length < 256) return null;
+      await tmpFile.writeAsBytes(bytes, flush: true);
+      await tmpFile.rename(finalFile.path);
+      coverCacheVersionNotifier.value = coverCacheVersionNotifier.value + 1;
+      return finalFile;
+    } catch (e) {
+      debugPrint('[MusicCache] Cover cache song $songId note: $e');
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+      return null;
+    } finally {
+      _inFlightCovers.remove(songId);
+      httpClient.close(force: true);
+    }
+  }
+
+  /// Fetches synced LRC (+ optional translated tlyric) from backend and caches to SD card.
+  Future<({String lrc, String? tlyric})?> fetchAndCacheLyrics({
+    required int songId,
+    required String baseUrl,
+    required String token,
+    Map<String, String>? fallbackDns,
+    BackendClient? backendClient,
+  }) async {
+    if (songId <= 0) return null;
+    final cached = getCachedLyrics(songId);
+    if (cached != null) return cached;
+
+    var base = baseUrl.trim();
+    while (base.endsWith('/')) {
+      base = base.substring(0, base.length - 1);
+    }
+    if (base.isEmpty || token.trim().isEmpty) return null;
+
+    if (!_initialized) await init();
+    final dir = _cacheDir;
+    if (_inFlightLyrics.contains(songId)) return null;
+    _inFlightLyrics.add(songId);
+
+    final ownsClient = backendClient == null;
+    final client = backendClient ??
+        BackendClient(
+          fallbackDns:
+              (fallbackDns != null && fallbackDns.isNotEmpty) ? fallbackDns : null,
+        );
+    try {
+      final uri = Uri.parse('$base/api/v1/music/netease/lyric?song_id=$songId');
+      final req = await client.httpClient
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 8));
+      req.headers.set('Authorization', 'Bearer ${token.trim()}');
+      req.headers.set('X-Device-Token', token.trim());
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return null;
+      final lrc = (decoded['lrc'] ?? decoded['lyric'] ?? '').toString();
+      final tlyricRaw = decoded['tlyric']?.toString();
+      final tlyric =
+          (tlyricRaw != null && tlyricRaw.trim().isNotEmpty) ? tlyricRaw : null;
+
+      if (dir != null) {
+        final finalFile = File('${dir.path}/song_$songId.lrc.json');
+        final tmpFile = File('${dir.path}/song_$songId.lrc.tmp');
+        try {
+          await tmpFile.writeAsString(
+            jsonEncode({'lrc': lrc, 'tlyric': tlyric ?? ''}),
+            flush: true,
+          );
+          await tmpFile.rename(finalFile.path);
+        } catch (_) {
+          try {
+            if (await tmpFile.exists()) await tmpFile.delete();
+          } catch (_) {}
+        }
+      }
+      return (lrc: lrc, tlyric: tlyric);
+    } catch (e) {
+      debugPrint('[MusicCache] Lyric cache song $songId note: $e');
+      return null;
+    } finally {
+      _inFlightLyrics.remove(songId);
+      if (ownsClient) client.close();
+    }
+  }
+
+  /// Non-blocking helper to cache cover art & LRC lyrics in the background while playing.
+  void cacheExtrasInBackground({
+    required int songId,
+    String? coverUrl,
+    required String baseUrl,
+    required String token,
+    Map<String, String>? fallbackDns,
+  }) {
+    if (songId <= 0) return;
+    if (coverUrl != null &&
+        coverUrl.trim().isNotEmpty &&
+        getCachedCoverFile(songId) == null) {
+      unawaited(downloadAndCacheCover(songId: songId, coverUrl: coverUrl));
+    }
+    if (baseUrl.trim().isNotEmpty &&
+        token.trim().isNotEmpty &&
+        getCachedLyrics(songId) == null) {
+      unawaited(
+        fetchAndCacheLyrics(
+          songId: songId,
+          baseUrl: baseUrl,
+          token: token,
+          fallbackDns: fallbackDns,
+        ),
+      );
+    }
   }
 
   Future<bool> isOnWifi() async {
@@ -512,6 +719,23 @@ class MusicCacheService {
         }
 
         final t = dedupedTracks[i];
+        // Also backfill cover image & synced lyrics onto SD card (tiny size, instant offline UX)
+        if (t.coverUrl != null &&
+            t.coverUrl!.trim().isNotEmpty &&
+            getCachedCoverFile(t.songId) == null) {
+          await downloadAndCacheCover(songId: t.songId, coverUrl: t.coverUrl!);
+        }
+        if (normalizedBase.isNotEmpty &&
+            token.trim().isNotEmpty &&
+            getCachedLyrics(t.songId) == null) {
+          await fetchAndCacheLyrics(
+            songId: t.songId,
+            baseUrl: normalizedBase,
+            token: token,
+            backendClient: client,
+          );
+        }
+
         if (getCachedFile(t.songId) != null) {
           done++;
           skipped++;
@@ -596,7 +820,10 @@ class MusicCacheService {
       try {
         await for (final entity in dir.list(followLinks: false)) {
           if (entity is File &&
-              (entity.path.endsWith('.audio') || entity.path.endsWith('.tmp'))) {
+              (entity.path.endsWith('.audio') ||
+                  entity.path.endsWith('.cover.jpg') ||
+                  entity.path.endsWith('.lrc.json') ||
+                  entity.path.endsWith('.tmp'))) {
             await entity.delete();
           }
         }

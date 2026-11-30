@@ -1,4 +1,6 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
+import '../services/music_cache_service.dart';
 
 /// Shared visual tokens matching the redesigned MyYaris iOS app (YarisTheme).
 abstract final class YarisCarTheme {
@@ -79,6 +81,7 @@ class YarisMusicArtwork extends StatelessWidget {
   final double borderRadius;
   final String? badgeLabel;
   final String? coverUrl;
+  final int? songId;
 
   const YarisMusicArtwork({
     super.key,
@@ -86,6 +89,7 @@ class YarisMusicArtwork extends StatelessWidget {
     this.borderRadius = 18,
     this.badgeLabel,
     this.coverUrl,
+    this.songId,
   });
 
   String? get _normalizedCoverUrl {
@@ -180,23 +184,43 @@ class YarisMusicArtwork extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final url = _normalizedCoverUrl;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(borderRadius),
-      child: url != null
-          ? SizedBox(
-              width: size,
-              height: size,
-              child: Image.network(
-                url,
-                width: size,
-                height: size,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _buildFallback(),
-                loadingBuilder: (context, child, progress) =>
-                    progress == null ? child : _buildFallback(),
-              ),
-            )
-          : _buildFallback(),
+    final sid = songId;
+    return ValueListenableBuilder<int>(
+      valueListenable: MusicCacheService().coverCacheVersionNotifier,
+      builder: (context, _, _) {
+        final File? localCover =
+            sid != null && sid > 0 ? MusicCacheService().getCachedCoverFile(sid) : null;
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(borderRadius),
+          child: localCover != null
+              ? SizedBox(
+                  width: size,
+                  height: size,
+                  child: Image.file(
+                    localCover,
+                    width: size,
+                    height: size,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => _buildFallback(),
+                  ),
+                )
+              : (url != null
+                  ? SizedBox(
+                      width: size,
+                      height: size,
+                      child: Image.network(
+                        url,
+                        width: size,
+                        height: size,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => _buildFallback(),
+                        loadingBuilder: (context, child, progress) =>
+                            progress == null ? child : _buildFallback(),
+                      ),
+                    )
+                  : _buildFallback()),
+        );
+      },
     );
   }
 }

@@ -7,6 +7,7 @@ import '../services/built_in_player_service.dart';
 import '../services/car_music_queue_controller.dart';
 import '../services/car_music_sync_service.dart';
 import '../services/storage_service.dart';
+import 'car_lyrics_mode_page.dart';
 import 'yaris_car_theme.dart';
 
 /// Full-featured music playback & queue tab matching the redesigned iOS style.
@@ -219,11 +220,14 @@ class _CarMusicTabState extends State<CarMusicTab> {
                   builder: (context, _) {
                     final track = _playerService.currentTrack;
                     final hasTrack = track.id.isNotEmpty && track.title != '无播放曲目';
+                    final songIdMatch = RegExp(r'(\d+)').firstMatch(track.id);
+                    final songId = songIdMatch != null ? int.tryParse(songIdMatch.group(1)!) : null;
                     return Row(
                       children: [
                         YarisMusicArtwork(
                           size: 108,
                           borderRadius: 22,
+                          songId: songId,
                           coverUrl: hasTrack ? track.coverUrl : null,
                         ),
                         const SizedBox(width: 16),
@@ -378,6 +382,18 @@ class _CarMusicTabState extends State<CarMusicTab> {
                 icon: const Icon(Icons.skip_next_rounded),
               ),
               const SizedBox(width: 12),
+              IconButton(
+                iconSize: 24,
+                color: YarisCarTheme.blue,
+                tooltip: '唱歌模式（纯歌词）',
+                onPressed: () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => CarLyricsModePage(storage: widget.storage),
+                  ),
+                ),
+                icon: const Icon(Icons.lyrics_rounded),
+              ),
               IconButton(
                 iconSize: 24,
                 color: YarisCarTheme.muted,
@@ -676,6 +692,9 @@ class _CarMusicTabState extends State<CarMusicTab> {
                                     YarisMusicArtwork(
                                       size: 36,
                                       borderRadius: 9,
+                                      songId: int.tryParse(
+                                        RegExp(r'(\d+)').firstMatch(item.id)?.group(1) ?? '',
+                                      ),
                                       coverUrl: item.coverUrl,
                                     ),
                                     const SizedBox(width: 10),

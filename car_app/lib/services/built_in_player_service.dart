@@ -460,6 +460,13 @@ class BuiltInPlayerService {
             token: token,
           );
         }
+        // Always cache cover art & LRC lyrics in background so offline artwork & 唱歌模式 work instantly
+        MusicCacheService().cacheExtrasInBackground(
+          songId: track.songId,
+          coverUrl: track.coverUrl,
+          baseUrl: _currentBaseUrl,
+          token: token,
+        );
       }
     } catch (e) {
       debugPrint('[BuiltInPlayer] Queue media could not be prepared');

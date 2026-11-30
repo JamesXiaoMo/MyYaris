@@ -11,6 +11,7 @@ import '../services/car_voice_assistant_service.dart';
 import '../services/storage_service.dart';
 import '../services/task_poller_service.dart';
 import 'car_dashboard_mode_page.dart';
+import 'car_lyrics_mode_page.dart';
 import 'car_music_tab.dart';
 import 'car_obd_tab.dart';
 import 'car_settings_tab.dart';
@@ -220,6 +221,18 @@ class _CarHomePageState extends State<CarHomePage> {
             onTap: () => Navigator.push<void>(
               context,
               MaterialPageRoute(builder: (_) => const CarDashboardModePage()),
+            ),
+          ),
+          const SizedBox(height: 6),
+          _RailItem(
+            icon: Icons.lyrics_rounded,
+            label: '唱歌',
+            selected: false,
+            onTap: () => Navigator.push<void>(
+              context,
+              MaterialPageRoute(
+                builder: (_) => CarLyricsModePage(storage: widget.storage),
+              ),
             ),
           ),
           const SizedBox(height: 10),
@@ -683,11 +696,14 @@ class _CarHomePageState extends State<CarHomePage> {
                 builder: (context, _) {
                   final track = _playerService.currentTrack;
                   final hasTrack = track.id.isNotEmpty && track.title != '无播放曲目';
+                  final songIdMatch = RegExp(r'(\d+)').firstMatch(track.id);
+                  final songId = songIdMatch != null ? int.tryParse(songIdMatch.group(1)!) : null;
                   return Row(
                     children: [
                       YarisMusicArtwork(
                         size: 80,
                         borderRadius: 18,
+                        songId: songId,
                         coverUrl: hasTrack ? track.coverUrl : null,
                       ),
                       const SizedBox(width: 14),
