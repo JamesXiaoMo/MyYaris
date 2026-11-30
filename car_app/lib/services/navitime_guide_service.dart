@@ -67,6 +67,9 @@ class NavitimeGuideService extends ChangeNotifier {
   int _missingSpeedLimitFrames = 0;
   DateTime? _lastSpeedLimitSeenAt;
   DateTime? _lastOverspeedAlertAt;
+  String? _activeManeuverId;
+  int? _lastNextDestMeters;
+  int _maneuverEpoch = 0;
 
   bool get serviceRunning => _serviceRunning;
   NavitimeBroadcastMode get broadcastMode => _broadcastMode;
@@ -208,39 +211,129 @@ class NavitimeGuideService extends ChangeNotifier {
 
     // Require 2 consecutive matching frames to eliminate sign-transition noise
     if (_candidateSpeedLimitHits >= 2 && limit != _confirmedSpeedLimit) {
-      final prev = _confirmedSpeedLimit;
       _confirmedSpeedLimit = limit;
-      if (_broadcastMode == NavitimeBroadcastMode.full &&
-          prev != null &&
-          limit < prev) {
-        final storage = _storage;
-        if (storage != null && _canAnnounceNow()) {
-          _speak(storage, '注意，前方限速降为$limit，请注意减速。');
-        }
-      }
     }
   }
 
-  bool _canAnnounceNow() {
+  bool _canAnnounceNow({Duration minGap = const Duration(seconds: 12)}) {
     if (CarVoiceAssistantService().isBusy || CarVoiceAssistantService().isRecording) {
       return false;
     }
     final now = DateTime.now();
-    if (_lastAnnounceAt != null &&
-        now.difference(_lastAnnounceAt!) < const Duration(seconds: 12)) {
+    if (_lastAnnounceAt != null && now.difference(_lastAnnounceAt!) < minGap) {
       return false;
     }
     return true;
   }
 
+  /// Formats recommended lane guidance naturally WITHOUT saying "第几车道".
+  static String formatNaturalLaneGuidance(
+    int? laneCount,
+    List<dynamic>? recLanes, {
+    String fallbackSummary = '',
+  }) {
+    if (laneCount != null && laneCount > 0 && recLanes != null && recLanes.isNotEmpty) {
+      final lanes = recLanes
+          .whereType<num>()
+          .map((e) => e.toInt())
+          .where((e) => e >= 1 && e <= laneCount)
+          .toList()
+        ..sort();
+      if (lanes.isNotEmpty) {
+        if (lanes.length >= laneCount) return '各车道均可通行';
+        if (lanes.length == 1) {
+          final lane = lanes.first;
+          if (lane == 1) return '请走最左侧车道';
+          if (lane == laneCount) return '请走最右侧车道';
+          if (lane == 2 && laneCount >= 4) return '请走偏左中间车道';
+          if (lane == laneCount - 1 && laneCount >= 4) return '请走偏右中间车道';
+          return '请走中间车道';
+        }
+        final countWord = lanes.length == 2 ? '两' : '${lanes.length}条';
+        if (lanes.first == 1) return '请走左侧$countWord车道';
+        if (lanes.last == laneCount) return '请走右侧$countWord车道';
+        return '请走中间车道';
+      }
+    }
+    // Strip any legacy "共X条车道" or "第X车道" phrasing from fallback text
+    final cleaned = fallbackSummary
+        .replaceAll(RegExp(r'共\d+条车道[，,]?\s*'), '')
+        .replaceAll(RegExp(r'第[\d、]+'), '')
+        .trim();
+    return cleaned;
+  }
+
+  /// Pure helper to build a concise Chinese prompt for ONLY the next intersection + two-ahead.
+  static String buildNextManeuverPrompt({
+    required String nextDestName,
+    required int? nextDestMeters,
+    required String nextTurnDir,
+    required String laneText,
+    required int? twoAheadMeters,
+    required String twoAheadDir,
+    required String traffic,
+    required bool isPassedNewIntersection,
+  }) {
+    final parts = <String>[];
+    final prefix = isPassedNewIntersection ? '下一路口，' : '';
+    final distCn =
+        nextDestMeters != null ? '前方${formatDistanceChinese(nextDestMeters)}' : '前方';
+    final place = nextDestName.isNotEmpty ? '在$nextDestName' : '';
+    final action = nextTurnDir.isNotEmpty ? nextTurnDir : '直行';
+
+    if (place.isNotEmpty) {
+      parts.add('$prefix$distCn$place$action');
+    } else {
+      parts.add('$prefix$distCn$action');
+    }
+
+    if (laneText.isNotEmpty) {
+      parts.add(laneText);
+    }
+
+    if (twoAheadDir.isNotEmpty && twoAheadDir != '直行') {
+      final twoDist = twoAheadMeters != null
+          ? '${formatDistanceChinese(twoAheadMeters)}后'
+          : '紧接着';
+      parts.add('之后$twoDist$twoAheadDir');
+    }
+
+    if (traffic == 'congested') {
+      parts.add('前方拥堵请提前并线');
+    }
+
+    return '${parts.join('，')}。';
+  }
+
+  /// Returns true when [speedKmh] strictly exceeds 150% of [speedLimitKmh].
+  static bool isOver150PercentSpeedLimit(double speedKmh, int speedLimitKmh) {
+    if (speedLimitKmh <= 0) return false;
+    return speedKmh > speedLimitKmh * 1.5;
+  }
+
   void _evaluateProactiveAnnouncement(Map<String, dynamic> snap) {
     final storage = _storage;
-    if (storage == null || !_canAnnounceNow()) return;
+    if (storage == null) return;
 
+    final obdSpeed = CarObdService().telemetryNotifier.value.speedKmh;
     final speedKmh = _currentSpeedKmh();
     final isHighwaySpeed = speedKmh >= 65.0;
-    final approachMeters = isHighwaySpeed ? 1500 : 850;
     final finalMeters = isHighwaySpeed ? 500 : 280;
+
+    // 1. High-priority safety check: Overspeed > 150% of current speed limit (45s cooldown)
+    final limit = _confirmedSpeedLimit;
+    if (limit != null &&
+        obdSpeed != null &&
+        isOver150PercentSpeedLimit(obdSpeed, limit)) {
+      final now = DateTime.now();
+      if ((_lastOverspeedAlertAt == null ||
+              now.difference(_lastOverspeedAlertAt!) >= const Duration(seconds: 45)) &&
+          _canAnnounceNow(minGap: const Duration(seconds: 4))) {
+        _lastOverspeedAlertAt = now;
+        _speak(storage, '注意安全，当前限速$limit，车速已超过限速百分之一百五十，请减速。');
+        return;
+      }
+    }
 
     final nextDestName = (snap['next_destination_name'] ?? '').toString().trim();
     final nextDestDistText = (snap['next_destination_distance'] ?? '').toString().trim();
@@ -250,105 +343,112 @@ class NavitimeGuideService extends ChangeNotifier {
     final twoAheadMeters = parseDistanceMeters(twoAheadDistText);
     final twoAheadDir = (snap['two_ahead_direction'] ?? '').toString().trim();
 
+    // Only inspect the immediate next intersection item (never read 2nd/3rd/4th intersections ahead)
     final rawItems = snap['upcoming_intersections'];
     final items = rawItems is List ? rawItems : const [];
+    Map<dynamic, dynamic>? nextItem;
+    if (items.isNotEmpty) {
+      for (final item in items) {
+        if (item is Map &&
+            nextDestName.isNotEmpty &&
+            (item['inter_name'] ?? '').toString().trim() == nextDestName) {
+          nextItem = item;
+          break;
+        }
+      }
+      if (nextItem == null && items.first is Map) {
+        final first = items.first as Map;
+        final firstMeters =
+            parseDistanceMeters((first['distance_text'] ?? '').toString());
+        if (nextDestMeters == null ||
+            firstMeters == null ||
+            (firstMeters - nextDestMeters).abs() <= 250) {
+          nextItem = first;
+        }
+      }
+    }
 
-    // 1. Lane guidance alert (speed-adaptive thresholds)
-    for (final item in items) {
-      if (item is! Map) continue;
-      final name = (item['inter_name'] ?? '').toString().trim();
-      final distText = (item['distance_text'] ?? '').toString().trim();
-      final meters = parseDistanceMeters(distText);
-      final laneSummary = (item['lane_summary'] ?? '').toString().trim();
-      final recLanes = item['recommended_lanes'];
-      final traffic = (item['traffic'] ?? 'unknown').toString();
+    final laneText = nextItem != null
+        ? formatNaturalLaneGuidance(
+            (nextItem['lane_count'] as num?)?.toInt(),
+            nextItem['recommended_lanes'] as List<dynamic>?,
+            fallbackSummary: (nextItem['lane_summary'] ?? '').toString(),
+          )
+        : '';
+    final traffic = (nextItem?['traffic'] ?? 'unknown').toString();
 
-      if (laneSummary.isNotEmpty &&
-          recLanes is List &&
-          recLanes.isNotEmpty &&
-          meters != null &&
-          meters <= approachMeters) {
-        final bucket = meters <= finalMeters ? 'near' : 'approach';
-        final key = 'lane:$name:$bucket:$laneSummary';
-        if (!_announcedKeys.contains(key)) {
-          _rememberKey(key);
-          final distCn = formatDistanceChinese(meters);
-          final turnHint = (name.isNotEmpty &&
-                  name == nextDestName &&
-                  nextTurnDir.isNotEmpty &&
-                  nextTurnDir != '直行')
-              ? nextTurnDir
-              : '';
-          final twoAheadHint = (bucket == 'near' &&
-                  twoAheadMeters != null &&
-                  twoAheadMeters <= 300 &&
-                  twoAheadDir.isNotEmpty &&
-                  twoAheadDir != '直行')
-              ? '，拐过去${formatDistanceChinese(twoAheadMeters)}后马上还有一次$twoAheadDir'
-              : '';
-          final trafficHint = traffic == 'congested'
-              ? '，前方红色拥堵请提前并线'
-              : (traffic == 'slow' ? '，前方略微缓行' : '');
-          final place = name.isNotEmpty ? '到达$name' : '路口';
-          final text = '前方$distCn$place$turnHint，$laneSummary$twoAheadHint$trafficHint。';
+    final hasNextInfo = nextDestName.isNotEmpty ||
+        (nextTurnDir.isNotEmpty && nextTurnDir != '直行') ||
+        laneText.isNotEmpty;
+
+    if (hasNextInfo) {
+      final maneuverId = '$nextDestName|$nextTurnDir';
+      final distanceResetUpward = _lastNextDestMeters != null &&
+          nextDestMeters != null &&
+          _lastNextDestMeters! <= 350 &&
+          nextDestMeters > _lastNextDestMeters! + 200;
+      final isNewIntersection =
+          (_activeManeuverId != null && maneuverId != _activeManeuverId) ||
+              distanceResetUpward;
+      final isFirstManeuver = _activeManeuverId == null;
+
+      if (isNewIntersection || isFirstManeuver) {
+        _maneuverEpoch++;
+        _activeManeuverId = maneuverId;
+      }
+      if (nextDestMeters != null) {
+        _lastNextDestMeters = nextDestMeters;
+      }
+
+      // 2. Passed previous intersection -> immediately announce how to go at the new next intersection
+      // (plus lane guidance and two-ahead turn if available)
+      final newKey = 'next_start:$_maneuverEpoch:$maneuverId';
+      if (!_announcedKeys.contains(newKey)) {
+        if (_canAnnounceNow(minGap: const Duration(seconds: 5))) {
+          _rememberKey(newKey);
+          final text = buildNextManeuverPrompt(
+            nextDestName: nextDestName,
+            nextDestMeters: nextDestMeters,
+            nextTurnDir: nextTurnDir,
+            laneText: laneText,
+            twoAheadMeters: twoAheadMeters,
+            twoAheadDir: twoAheadDir,
+            traffic: traffic,
+            isPassedNewIntersection: isNewIntersection,
+          );
+          _speak(storage, text);
+          return;
+        }
+      }
+
+      // 3. Close-approach reminder right before the turn (or when lane info appears late)
+      if (nextDestMeters != null && nextDestMeters <= finalMeters) {
+        final nearKey = 'next_near:$_maneuverEpoch:$maneuverId:$laneText';
+        if (!_announcedKeys.contains(nearKey) &&
+            _canAnnounceNow(minGap: const Duration(seconds: 10))) {
+          _rememberKey(nearKey);
+          final text = buildNextManeuverPrompt(
+            nextDestName: nextDestName,
+            nextDestMeters: nextDestMeters,
+            nextTurnDir: nextTurnDir,
+            laneText: laneText,
+            twoAheadMeters: twoAheadMeters,
+            twoAheadDir: twoAheadDir,
+            traffic: traffic,
+            isPassedNewIntersection: false,
+          );
           _speak(storage, text);
           return;
         }
       }
     }
 
-    // 2. Full mode: Major turn / highway ramp + continuous two-ahead turn alert
-    if (_broadcastMode == NavitimeBroadcastMode.full &&
-        nextDestMeters != null &&
-        nextDestMeters <= approachMeters &&
-        nextTurnDir.isNotEmpty &&
-        nextTurnDir != '直行') {
-      final bucket = nextDestMeters <= finalMeters ? 'near' : 'approach';
-      final key = 'turn:$nextDestName:$bucket:$nextTurnDir';
-      if (!_announcedKeys.contains(key)) {
-        _rememberKey(key);
-        final distCn = formatDistanceChinese(nextDestMeters);
-        final place = nextDestName.isNotEmpty ? '在$nextDestName' : '';
-        final twoAheadHint = (bucket == 'near' &&
-                twoAheadMeters != null &&
-                twoAheadMeters <= 300 &&
-                twoAheadDir.isNotEmpty &&
-                twoAheadDir != '直行')
-            ? '，之后${formatDistanceChinese(twoAheadMeters)}马上还有一次$twoAheadDir'
-            : '';
-        _speak(storage, '前方$distCn$place$nextTurnDir$twoAheadHint。');
-        return;
-      }
-    }
-
-    // 3. Congestion alert within 3km
-    for (final item in items) {
-      if (item is! Map) continue;
-      final name = (item['inter_name'] ?? '').toString().trim();
-      final distText = (item['distance_text'] ?? '').toString().trim();
-      final meters = parseDistanceMeters(distText);
-      final traffic = (item['traffic'] ?? 'unknown').toString();
-      if ((traffic == 'congested' || traffic == 'slow') &&
-          meters != null &&
-          meters <= 3000) {
-        final key = 'traffic:$name:$traffic';
-        if (!_announcedKeys.contains(key)) {
-          _rememberKey(key);
-          final distCn = formatDistanceChinese(meters);
-          final place = name.isNotEmpty ? '$name附近' : '前方路段';
-          final levelCn = traffic == 'congested' ? '红色拥堵' : '橙色缓行';
-          _speak(storage, '注意，前方$distCn处的$place目前$levelCn，请提前注意车速。');
-          return;
-        }
-      }
-    }
-
-    // 4. Low fuel (<20%) or fatigue (>=2h) + upcoming SA/PA/道の駅 alert
+    // 4. Low fuel (<20%) or fatigue (>=2h) + immediate upcoming SA/PA/道の駅 alert
     final fuelPct = CarObdService().telemetryNotifier.value.fuelLevelPercent;
     final lowFuel = fuelPct != null && fuelPct < 20.0;
     final fatigue = _driveStartedAt != null &&
         DateTime.now().difference(_driveStartedAt!) >= const Duration(hours: 2);
-    if (lowFuel || fatigue) {
+    if ((lowFuel || fatigue) && _canAnnounceNow()) {
       for (final item in items) {
         if (item is! Map) continue;
         final name = (item['inter_name'] ?? '').toString().trim();
@@ -370,20 +470,6 @@ class NavitimeGuideService extends ChangeNotifier {
             return;
           }
         }
-      }
-    }
-
-    // 5. Full mode: Gentle overspeed alert (+12 km/h over confirmed limit, 60s cooldown)
-    final limit = _confirmedSpeedLimit;
-    if (_broadcastMode == NavitimeBroadcastMode.full &&
-        limit != null &&
-        CarObdService().telemetryNotifier.value.speedKmh != null &&
-        speedKmh >= limit + 12.0) {
-      final now = DateTime.now();
-      if (_lastOverspeedAlertAt == null ||
-          now.difference(_lastOverspeedAlertAt!) >= const Duration(seconds: 60)) {
-        _lastOverspeedAlertAt = now;
-        _speak(storage, '当前车速偏快，本路段限速$limit，请注意控制车速。');
       }
     }
   }

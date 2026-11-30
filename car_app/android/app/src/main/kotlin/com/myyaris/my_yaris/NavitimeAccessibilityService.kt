@@ -678,23 +678,24 @@ class NavitimeAccessibilityService : AccessibilityService() {
     }
 
     private fun buildLaneSummary(laneCount: Int, recommended: List<Int>): String {
-        if (recommended.isEmpty()) return "共${laneCount}条车道"
-        if (recommended.size == laneCount) return "共${laneCount}条车道，全部可通行"
+        if (recommended.isEmpty()) return ""
+        if (recommended.size == laneCount) return "各车道均可通行"
         if (recommended.size == 1) {
             val lane = recommended.first()
             return when {
-                lane == 1 -> "共${laneCount}条车道，请走最左侧第1车道"
-                lane == laneCount -> "共${laneCount}条车道，请走最右侧第${lane}车道"
-                else -> "共${laneCount}条车道，请走中间第${lane}车道"
+                lane == 1 -> "请走最左侧车道"
+                lane == laneCount -> "请走最右侧车道"
+                lane == 2 && laneCount >= 4 -> "请走偏左中间车道"
+                lane == laneCount - 1 && laneCount >= 4 -> "请走偏右中间车道"
+                else -> "请走中间车道"
             }
         }
-        val joined = recommended.joinToString("、")
-        val sideHint = when {
-            recommended.first() == 1 -> "左侧"
-            recommended.last() == laneCount -> "右侧"
-            else -> "中间"
+        val countWord = if (recommended.size == 2) "两" else "${recommended.size}条"
+        return when {
+            recommended.first() == 1 -> "请走左侧${countWord}车道"
+            recommended.last() == laneCount -> "请走右侧${countWord}车道"
+            else -> "请走中间车道"
         }
-        return "共${laneCount}条车道，请走${sideHint}第${joined}车道"
     }
 
     private fun firstTextById(root: AccessibilityNodeInfo, fullId: String): String {
