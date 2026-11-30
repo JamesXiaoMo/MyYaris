@@ -132,139 +132,170 @@ class _CarHomePageState extends State<CarHomePage> {
     ];
 
     return Container(
-      width: 96,
+      width: 92,
       decoration: const BoxDecoration(
         color: YarisCarTheme.paper,
         border: Border(right: BorderSide(color: YarisCarTheme.line, width: 1)),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 16),
-      child: Column(
-        children: [
-          const SizedBox(height: 4),
-          for (int i = 0; i < items.length; i++) ...[
-            _RailItem(
-              icon: items[i].icon,
-              label: items[i].label,
-              selected: _selectedTab == i,
-              onTap: () => setState(() => _selectedTab = i),
-            ),
-            const SizedBox(height: 8),
-          ],
-          const Spacer(),
-          ListenableBuilder(
-            listenable: CarVoiceAssistantService(),
-            builder: (context, _) {
-              final voice = CarVoiceAssistantService();
-              final recording = voice.isRecording;
-              final busy = voice.isBusy;
-              final bg = recording
-                  ? YarisCarTheme.red
-                  : (busy ? YarisCarTheme.red.withValues(alpha: 0.14) : Colors.transparent);
-              final fg = recording
-                  ? Colors.white
-                  : (busy ? YarisCarTheme.red : YarisCarTheme.ink);
-              return Material(
-                color: bg,
-                borderRadius: BorderRadius.circular(14),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(14),
-                  onTap: busy ? null : () => voice.toggleVoice(widget.storage),
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: recording
-                            ? YarisCarTheme.red
-                            : YarisCarTheme.red.withValues(alpha: 0.35),
-                        width: 1.2,
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          recording
-                              ? Icons.stop_rounded
-                              : (busy ? Icons.graphic_eq_rounded : Icons.mic_rounded),
-                          color: fg,
-                          size: 24,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (int i = 0; i < items.length; i++) ...[
+                        _RailItem(
+                          icon: items[i].icon,
+                          label: items[i].label,
+                          selected: _selectedTab == i,
+                          onTap: () => setState(() => _selectedTab = i),
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          recording
-                              ? '结束'
-                              : (voice.state == VoiceAssistantState.thinking
-                                  ? '思考中'
-                                  : (voice.state == VoiceAssistantState.speaking
-                                      ? '播报中'
-                                      : '语音')),
-                          style: TextStyle(
-                            color: fg,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
+                        if (i < items.length - 1) const SizedBox(height: 4),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ListenableBuilder(
+                        listenable: CarVoiceAssistantService(),
+                        builder: (context, _) {
+                          final voice = CarVoiceAssistantService();
+                          final recording = voice.isRecording;
+                          final busy = voice.isBusy;
+                          final bg = recording
+                              ? YarisCarTheme.red
+                              : (busy
+                                  ? YarisCarTheme.red.withValues(alpha: 0.14)
+                                  : Colors.transparent);
+                          final fg = recording
+                              ? Colors.white
+                              : (busy ? YarisCarTheme.red : YarisCarTheme.ink);
+                          return Material(
+                            color: bg,
+                            borderRadius: BorderRadius.circular(13),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(13),
+                              onTap:
+                                  busy ? null : () => voice.toggleVoice(widget.storage),
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(vertical: 6),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(13),
+                                  border: Border.all(
+                                    color: recording
+                                        ? YarisCarTheme.red
+                                        : YarisCarTheme.red.withValues(alpha: 0.35),
+                                    width: 1.2,
+                                  ),
+                                ),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      recording
+                                          ? Icons.stop_rounded
+                                          : (busy
+                                              ? Icons.graphic_eq_rounded
+                                              : Icons.mic_rounded),
+                                      color: fg,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      recording
+                                          ? '结束'
+                                          : (voice.state == VoiceAssistantState.thinking
+                                              ? '思考中'
+                                              : (voice.state ==
+                                                      VoiceAssistantState.speaking
+                                                  ? '播报中'
+                                                  : '语音')),
+                                      style: TextStyle(
+                                        color: fg,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 4),
+                      _RailItem(
+                        icon: Icons.speed_rounded,
+                        label: '仪表',
+                        selected: false,
+                        onTap: () => Navigator.push<void>(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const CarDashboardModePage(),
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-          const SizedBox(height: 8),
-          _RailItem(
-            icon: Icons.speed_rounded,
-            label: '仪表',
-            selected: false,
-            onTap: () => Navigator.push<void>(
-              context,
-              MaterialPageRoute(builder: (_) => const CarDashboardModePage()),
-            ),
-          ),
-          const SizedBox(height: 6),
-          _RailItem(
-            icon: Icons.lyrics_rounded,
-            label: '唱歌',
-            selected: false,
-            onTap: () => Navigator.push<void>(
-              context,
-              MaterialPageRoute(
-                builder: (_) => CarLyricsModePage(storage: widget.storage),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          ValueListenableBuilder<bool>(
-            valueListenable: CarMusicSyncService().isHealthyNotifier,
-            builder: (context, healthy, _) {
-              final online = healthy;
-              return Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: online ? YarisCarTheme.green : YarisCarTheme.muted,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    online ? '在线' : '离线',
-                    style: TextStyle(
-                      color: online ? YarisCarTheme.green : YarisCarTheme.muted,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+                      ),
+                      const SizedBox(height: 4),
+                      _RailItem(
+                        icon: Icons.lyrics_rounded,
+                        label: '唱歌',
+                        selected: false,
+                        onTap: () => Navigator.push<void>(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => CarLyricsModePage(storage: widget.storage),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      ValueListenableBuilder<bool>(
+                        valueListenable: CarMusicSyncService().isHealthyNotifier,
+                        builder: (context, healthy, _) {
+                          final online = healthy;
+                          return Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  color: online
+                                      ? YarisCarTheme.green
+                                      : YarisCarTheme.muted,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                online ? '在线' : '离线',
+                                style: TextStyle(
+                                  color: online
+                                      ? YarisCarTheme.green
+                                      : YarisCarTheme.muted,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ],
-              );
-            },
-          ),
-        ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -967,21 +998,21 @@ class _RailItem extends StatelessWidget {
         onTap: onTap,
         child: SizedBox(
           width: double.infinity,
-          height: 56,
+          height: 44,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(
                 icon,
-                size: 22,
+                size: 20,
                 color: selected ? YarisCarTheme.blue : YarisCarTheme.muted,
               ),
-              const SizedBox(height: 3),
+              const SizedBox(height: 2),
               Text(
                 label,
                 style: TextStyle(
                   color: selected ? YarisCarTheme.blue : YarisCarTheme.ink,
-                  fontSize: 12,
+                  fontSize: 11,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                 ),
               ),
