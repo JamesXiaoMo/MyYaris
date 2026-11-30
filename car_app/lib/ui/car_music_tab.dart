@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -224,11 +225,15 @@ class _CarMusicTabState extends State<CarMusicTab> {
                     final songId = songIdMatch != null ? int.tryParse(songIdMatch.group(1)!) : null;
                     return Row(
                       children: [
-                        YarisMusicArtwork(
-                          size: 108,
-                          borderRadius: 22,
-                          songId: songId,
-                          coverUrl: hasTrack ? track.coverUrl : null,
+                        AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 320),
+                          child: YarisMusicArtwork(
+                            key: ValueKey('music-art-$songId-${track.coverUrl ?? ""}'),
+                            size: 108,
+                            borderRadius: 22,
+                            songId: songId,
+                            coverUrl: hasTrack ? track.coverUrl : null,
+                          ),
                         ),
                         const SizedBox(width: 16),
                         Expanded(
@@ -737,11 +742,21 @@ class _CarMusicTabState extends State<CarMusicTab> {
                                           }
                                         },
                                       )
+                                    else if (selected)
+                                      StreamBuilder<bool>(
+                                        stream: _playerService.player.playingStream,
+                                        initialData: _playerService.player.playing,
+                                        builder: (context, playSnap) =>
+                                            _MiniEqualizerBars(
+                                          playing: playSnap.data ?? false,
+                                          color: YarisCarTheme.blue,
+                                        ),
+                                      )
                                     else
-                                      Icon(
-                                        selected ? Icons.equalizer_rounded : Icons.play_arrow_rounded,
+                                      const Icon(
+                                        Icons.play_arrow_rounded,
                                         size: 18,
-                                        color: selected ? YarisCarTheme.blue : YarisCarTheme.muted,
+                                        color: YarisCarTheme.muted,
                                       ),
                                   ],
                                 ),
@@ -810,6 +825,82 @@ class _ModePillButton extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MiniEqualizerBars extends StatefulWidget {
+  final bool playing;
+  final Color color;
+
+  const _MiniEqualizerBars({required this.playing, required this.color});
+
+  @override
+  State<_MiniEqualizerBars> createState() => _MiniEqualizerBarsState();
+}
+
+class _MiniEqualizerBarsState extends State<_MiniEqualizerBars>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+    if (widget.playing) _ctrl.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MiniEqualizerBars oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.playing != oldWidget.playing) {
+      if (widget.playing) {
+        _ctrl.repeat();
+      } else {
+        _ctrl.stop();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: SizedBox(
+        width: 16,
+        height: 16,
+        child: AnimatedBuilder(
+          animation: _ctrl,
+          builder: (context, _) {
+            final t = _ctrl.value * 2 * math.pi;
+            return Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: List.generate(3, (i) {
+                final h = widget.playing
+                    ? 4.0 + (math.sin(t + i * 1.7) * 0.5 + 0.5) * 11.0
+                    : (i == 1 ? 8.0 : 5.0);
+                return Container(
+                  width: 3,
+                  height: h,
+                  decoration: BoxDecoration(
+                    color: widget.color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                );
+              }),
+            );
+          },
         ),
       ),
     );

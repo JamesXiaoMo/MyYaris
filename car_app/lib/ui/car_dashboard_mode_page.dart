@@ -157,9 +157,16 @@ class _CarDashboardModePageState extends State<CarDashboardModePage> {
                                 child: _CyberCard(
                                   title: 'G-FORCE',
                                   child: Center(
-                                    child: CustomPaint(
-                                      size: const Size(140, 140),
-                                      painter: _GForcePainter(_longitudinalG),
+                                    child: RepaintBoundary(
+                                      child: TweenAnimationBuilder<double>(
+                                        tween: Tween<double>(end: _longitudinalG),
+                                        duration: const Duration(milliseconds: 220),
+                                        curve: Curves.easeOutCubic,
+                                        builder: (context, animG, _) => CustomPaint(
+                                          size: const Size(140, 140),
+                                          painter: _GForcePainter(animG),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -196,70 +203,108 @@ class _CarDashboardModePageState extends State<CarDashboardModePage> {
                         ),
                         const SizedBox(width: 14),
 
-                        // Center: Giant Speedometer + RPM Arc
+                        // Center: Giant Speedometer + RPM Arc (smooth 60fps interpolation)
                         Expanded(
                           flex: 5,
-                          child: Container(
-                            decoration: BoxDecoration(
-                              gradient: const RadialGradient(
-                                colors: [Color(0xFF121A2C), Color(0xFF090D18)],
-                                radius: 0.9,
-                              ),
-                              borderRadius: BorderRadius.circular(28),
-                              border: Border.all(
-                                color: const Color(0xFF1F2D4A),
-                                width: 1.5,
-                              ),
-                            ),
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                CustomPaint(
-                                  size: const Size(310, 310),
-                                  painter: _CyberArcGaugePainter(
-                                    speedKmh: speed,
-                                    rpm: rpm,
-                                    isEv: isEv,
-                                  ),
-                                ),
-                                Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      speed.round().toString(),
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 92,
-                                        fontWeight: FontWeight.w900,
-                                        height: 0.95,
-                                        letterSpacing: -2,
+                          child: RepaintBoundary(
+                            child: TweenAnimationBuilder<double>(
+                              tween: Tween<double>(end: speed),
+                              duration: const Duration(milliseconds: 220),
+                              curve: Curves.easeOutCubic,
+                              builder: (context, animSpeed, _) {
+                                return TweenAnimationBuilder<double>(
+                                  tween: Tween<double>(end: rpm),
+                                  duration: const Duration(milliseconds: 220),
+                                  curve: Curves.easeOutCubic,
+                                  builder: (context, animRpm, _) {
+                                    final isHighSpeed = animSpeed >= 115.0;
+                                    return AnimatedContainer(
+                                      duration: const Duration(milliseconds: 300),
+                                      decoration: BoxDecoration(
+                                        gradient: const RadialGradient(
+                                          colors: [Color(0xFF121A2C), Color(0xFF090D18)],
+                                          radius: 0.9,
+                                        ),
+                                        borderRadius: BorderRadius.circular(28),
+                                        border: Border.all(
+                                          color: isHighSpeed
+                                              ? const Color(0xFFFF2E4C)
+                                              : (isEv
+                                                  ? const Color(0xFF00E676).withValues(alpha: 0.45)
+                                                  : const Color(0xFF1F2D4A)),
+                                          width: isHighSpeed ? 2.2 : 1.5,
+                                        ),
+                                        boxShadow: isHighSpeed
+                                            ? [
+                                                BoxShadow(
+                                                  color: const Color(0xFFFF2E4C).withValues(alpha: 0.25),
+                                                  blurRadius: 24,
+                                                  spreadRadius: 1,
+                                                ),
+                                              ]
+                                            : null,
                                       ),
-                                    ),
-                                    const SizedBox(height: 6),
-                                    const Text(
-                                      'KM / H',
-                                      style: TextStyle(
-                                        color: Color(0xFF00E5FF),
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 3,
+                                      child: Stack(
+                                        alignment: Alignment.center,
+                                        children: [
+                                          CustomPaint(
+                                            size: const Size(310, 310),
+                                            painter: _CyberArcGaugePainter(
+                                              speedKmh: animSpeed,
+                                              rpm: animRpm,
+                                              isEv: isEv,
+                                            ),
+                                          ),
+                                          Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                animSpeed.round().toString(),
+                                                style: TextStyle(
+                                                  color: isHighSpeed
+                                                      ? const Color(0xFFFF6B81)
+                                                      : Colors.white,
+                                                  fontSize: 92,
+                                                  fontWeight: FontWeight.w900,
+                                                  height: 0.95,
+                                                  letterSpacing: -2,
+                                                  fontFeatures: const [
+                                                    FontFeature.tabularFigures(),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(height: 6),
+                                              const Text(
+                                                'KM / H',
+                                                style: TextStyle(
+                                                  color: Color(0xFF00E5FF),
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w800,
+                                                  letterSpacing: 3,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 14),
+                                              Text(
+                                                animRpm > 0
+                                                    ? '${animRpm.round()} RPM'
+                                                    : (isEv ? 'ELECTRIC DRIVE' : 'READY'),
+                                                style: TextStyle(
+                                                  color: isEv
+                                                      ? const Color(0xFF00E676)
+                                                      : const Color(0xFF8A9AB8),
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  letterSpacing: 1.2,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
                                       ),
-                                    ),
-                                    const SizedBox(height: 14),
-                                    Text(
-                                      rpm > 0 ? '${rpm.round()} RPM' : (isEv ? 'ELECTRIC DRIVE' : 'READY'),
-                                      style: TextStyle(
-                                        color: isEv
-                                            ? const Color(0xFF00E676)
-                                            : const Color(0xFF8A9AB8),
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: 1.2,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
+                                    );
+                                  },
+                                );
+                              },
                             ),
                           ),
                         ),

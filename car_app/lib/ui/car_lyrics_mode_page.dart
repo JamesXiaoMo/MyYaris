@@ -365,11 +365,15 @@ class _CarLyricsModePageState extends State<CarLyricsModePage> {
                       // Compact top bar
                       Row(
                         children: [
-                          YarisMusicArtwork(
-                            size: 46,
-                            borderRadius: 12,
-                            songId: songId,
-                            coverUrl: hasTrack ? track.coverUrl : null,
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 360),
+                            child: YarisMusicArtwork(
+                              key: ValueKey('lyrics-art-$songId-${track.coverUrl ?? ""}'),
+                              size: 46,
+                              borderRadius: 12,
+                              songId: songId,
+                              coverUrl: hasTrack ? track.coverUrl : null,
+                            ),
                           ),
                           const SizedBox(width: 12),
                           Expanded(
@@ -576,18 +580,22 @@ class _CarLyricsModePageState extends State<CarLyricsModePage> {
               },
               child: Padding(
                 padding: EdgeInsets.symmetric(vertical: isActive ? 16 : 11),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    AnimatedDefaultTextStyle(
-                      duration: const Duration(milliseconds: 240),
-                      curve: Curves.easeOutCubic,
-                      style: TextStyle(
-                        color: isActive
-                            ? Colors.white
-                            : Colors.white.withValues(alpha: isNear ? 0.48 : 0.28),
-                        fontSize: mainSize,
-                        fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                child: AnimatedScale(
+                  scale: isActive ? 1.04 : 0.96,
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeOutCubic,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      AnimatedDefaultTextStyle(
+                        duration: const Duration(milliseconds: 240),
+                        curve: Curves.easeOutCubic,
+                        style: TextStyle(
+                          color: isActive
+                              ? Colors.white
+                              : Colors.white.withValues(alpha: isNear ? 0.48 : 0.28),
+                          fontSize: mainSize,
+                          fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
                         height: 1.32,
                         shadows: isActive
                             ? [
@@ -624,6 +632,7 @@ class _CarLyricsModePageState extends State<CarLyricsModePage> {
                       ),
                     ],
                   ],
+                ),
                 ),
               ),
             );

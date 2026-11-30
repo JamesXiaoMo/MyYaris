@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/music_queue_models.dart';
@@ -351,15 +352,17 @@ class _CarHomePageState extends State<CarHomePage> {
                 children: [
                   Row(
                     children: [
-                      Icon(
-                        isRec
-                            ? Icons.mic_rounded
-                            : (voice.isBusy
-                                ? Icons.auto_awesome_rounded
-                                : Icons.assistant_rounded),
-                        color: isRec ? YarisCarTheme.red : const Color(0xFF4C9BFF),
-                        size: 22,
-                      ),
+                      if (isRec || voice.isBusy)
+                        _VoiceWaveformBars(
+                          color: isRec ? YarisCarTheme.red : const Color(0xFF4C9BFF),
+                          fast: isRec,
+                        )
+                      else
+                        const Icon(
+                          Icons.assistant_rounded,
+                          color: Color(0xFF4C9BFF),
+                          size: 22,
+                        ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
@@ -1008,34 +1011,118 @@ class _RailItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: selected ? YarisCarTheme.periwinkle : Colors.transparent,
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      decoration: BoxDecoration(
+        color: selected ? YarisCarTheme.periwinkle : Colors.transparent,
         borderRadius: BorderRadius.circular(16),
-        onTap: onTap,
-        child: SizedBox(
-          width: double.infinity,
-          height: 44,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                icon,
-                size: 20,
-                color: selected ? YarisCarTheme.blue : YarisCarTheme.muted,
-              ),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: TextStyle(
-                  color: selected ? YarisCarTheme.blue : YarisCarTheme.ink,
-                  fontSize: 11,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: SizedBox(
+            width: double.infinity,
+            height: 44,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                AnimatedScale(
+                  scale: selected ? 1.08 : 1.0,
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutBack,
+                  child: Icon(
+                    icon,
+                    size: 20,
+                    color: selected ? YarisCarTheme.blue : YarisCarTheme.muted,
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: selected ? YarisCarTheme.blue : YarisCarTheme.ink,
+                    fontSize: 11,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _VoiceWaveformBars extends StatefulWidget {
+  final Color color;
+  final bool fast;
+
+  const _VoiceWaveformBars({required this.color, required this.fast});
+
+  @override
+  State<_VoiceWaveformBars> createState() => _VoiceWaveformBarsState();
+}
+
+class _VoiceWaveformBarsState extends State<_VoiceWaveformBars>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: Duration(milliseconds: widget.fast ? 720 : 1100),
+    )..repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _VoiceWaveformBars oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.fast != widget.fast) {
+      _ctrl.duration = Duration(milliseconds: widget.fast ? 720 : 1100);
+      _ctrl.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: SizedBox(
+        width: 24,
+        height: 20,
+        child: AnimatedBuilder(
+          animation: _ctrl,
+          builder: (context, _) {
+            final t = _ctrl.value * 2 * math.pi;
+            return Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: List.generate(4, (i) {
+                final phase = t + i * 1.15;
+                final h = 6.0 + (math.sin(phase) * 0.5 + 0.5) * 12.0;
+                return Container(
+                  width: 3.5,
+                  height: h,
+                  decoration: BoxDecoration(
+                    color: widget.color,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                );
+              }),
+            );
+          },
         ),
       ),
     );
