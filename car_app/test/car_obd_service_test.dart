@@ -464,4 +464,61 @@ void main() {
       obd.resetFuelFilterState();
     });
   });
+
+  group('OBDb Toyota-Yaris (MXPH10 TNGA) Decoders', () {
+    final obd = CarObdService();
+
+    test('decodes 7D2 SOC, HV battery V/A/kW, MG2 motor, temps, boost and regen', () {
+      // 7D2/221F5B: 0x99 (153) * 100 / 255 = 60.0%
+      expect(obd.parseTngaYarisSoc('62 1F 5B 99'), closeTo(60.0, 0.1));
+      expect(obd.parseTngaYarisSoc('7F 22 31'), isNull);
+
+      // 7D2/221F9A: bytes[2..3]=0x3200 (12800 * 156.25 / 10000 = 200.0V), bytes[4..5]=0xFF9C (-100 / 10 = -10.0A) -> -2.0 kW
+      final hv = obd.parseTngaYarisHvBattery('009\r0: 62 1F 9A 00 00 32\r1: 00 FF 9C 00 00 00');
+      expect(hv, isNotNull);
+      expect(hv!.$1, closeTo(200.0, 0.1));
+      expect(hv.$2, closeTo(-10.0, 0.1));
+      expect(hv.$3, closeTo(-2.0, 0.05));
+
+      // 7D2/2210A1: rpm = 0x85DC (34268) - 32768 = 1500 rpm; tq = 0x8320 (33568)/8 - 4096 = +100.0 Nm
+      final motor = obd.parseTngaYarisMotor('62 10 A1 85 DC 00 00 00 00 83 20');
+      expect(motor, isNotNull);
+      expect(motor!.$1, closeTo(1500.0, 0.1));
+      expect(motor.$2, closeTo(100.0, 0.1));
+
+      // 7D2/2210A4 (MG1 inv) = 0x50 (80) - 40 = 40°C
+      expect(obd.parseTngaYarisTempByte('62 10 A4 50', '10A4'), closeTo(40.0, 0.1));
+      // 7D2/221040 (Transaxle oil, byte 2) = 0x64 (100) - 40 = 60°C
+      expect(obd.parseTngaYarisTempByte('62 10 40 00 00 64', '1040', byteOffset: 2), closeTo(60.0, 0.1));
+      // 7D2/221829 (HV max temp, -50 offset) = 0x52 (82) - 50 = 32°C
+      expect(obd.parseTngaYarisTempByte('62 18 29 52', '1829', offset: -50.0), closeTo(32.0, 0.1));
+
+      // 7D2/2210B0: VL = 0x0190 (400)/2 = 200.0V, VH = 0x03E8 (1000)/2 = 500.0V
+      final boost = obd.parseTngaYarisBoostVoltages('62 10 B0 01 90 03 E8');
+      expect(boost, isNotNull);
+      expect(boost!.$1, closeTo(200.0, 0.1));
+      expect(boost.$2, closeTo(500.0, 0.1));
+
+      // 7D2/2215F8 (12V temp): 0x028A (650)/10 - 40 = 25.0°C
+      expect(obd.parseTngaYarisAux12vTemp('62 15 F8 02 8A'), closeTo(25.0, 0.1));
+
+      // 7D2/220102 (Key cycles): 0x01F4 = 500
+      expect(obd.parseTngaYarisKeyCycles('62 01 02 01 F4'), 500);
+    });
+
+    test('decodes 747 multi-frame cell voltages, 7C4 cabin temp and 700 oil pressure', () {
+      // 747/22182E: 3 cells: 0xC000 (3.750V), 0xC28F (3.800V), 0x0000 (empty slot ignored)
+      final cells = obd.parseTngaYarisHvCellVoltages('009\r0: 62 18 2E C0 00 C2\r1: 8F 00 00 00 00');
+      expect(cells, isNotNull);
+      expect(cells!.$1, closeTo(3.800, 0.005));
+      expect(cells.$2, closeTo(3.750, 0.005));
+      expect(cells.$4, closeTo(0.050, 0.005));
+
+      // 7C4/2121: 0x72 (114) * 0.25 - 6.5 = 22.0°C
+      expect(obd.parseTngaYarisCabinTemp('61 21 72'), closeTo(22.0, 0.1));
+
+      // 700/221074: 0x0F00 (3840) * 10 / 128 = 300.0 kPa
+      expect(obd.parseTngaYarisOilPressure('62 10 74 0F 00'), closeTo(300.0, 0.1));
+    });
+  });
 }

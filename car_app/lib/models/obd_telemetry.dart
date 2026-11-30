@@ -45,6 +45,7 @@ class ObdTelemetry {
   final double? totalFuelConsumedLiters; // 累计总油耗 (L)
   final double? intakeAirTemp; // 进气温度 (°C)
   final double? ambientAirTemp; // 环境温度 (°C)
+  final double? cabinTemp; // 车内温度 (°C, 7C4/2121)
   final double? catalystTemp; // 三元催化器温度 1 (°C)
   final double? catalystTemp2; // 三元催化器温度 2 (°C)
   final double? throttlePosition; // 节气门开度 (%)
@@ -109,6 +110,7 @@ class ObdTelemetry {
     this.totalFuelConsumedLiters,
     this.intakeAirTemp,
     this.ambientAirTemp,
+    this.cabinTemp,
     this.catalystTemp,
     this.catalystTemp2,
     this.throttlePosition,
@@ -170,6 +172,7 @@ class ObdTelemetry {
     double? totalFuelConsumedLiters,
     double? intakeAirTemp,
     double? ambientAirTemp,
+    double? cabinTemp,
     double? catalystTemp,
     double? catalystTemp2,
     double? throttlePosition,
@@ -232,6 +235,7 @@ class ObdTelemetry {
           totalFuelConsumedLiters ?? this.totalFuelConsumedLiters,
       intakeAirTemp: intakeAirTemp ?? this.intakeAirTemp,
       ambientAirTemp: ambientAirTemp ?? this.ambientAirTemp,
+      cabinTemp: cabinTemp ?? this.cabinTemp,
       catalystTemp: catalystTemp ?? this.catalystTemp,
       catalystTemp2: catalystTemp2 ?? this.catalystTemp2,
       throttlePosition: throttlePosition ?? this.throttlePosition,
@@ -298,6 +302,7 @@ class ObdTelemetry {
       'total_fuel_consumed_liters': totalFuelConsumedLiters,
       'intake_air_temp': intakeAirTemp,
       'ambient_air_temp': ambientAirTemp,
+      'cabin_temp': cabinTemp,
       'catalyst_temp': catalystTemp,
       'catalyst_temp2': catalystTemp2,
       'throttle_position': throttlePosition,

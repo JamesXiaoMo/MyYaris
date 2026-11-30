@@ -603,10 +603,14 @@ class CarObdService {
       }
 
       // 仅当车辆 CAN 总线已明确就绪 (PID 0100 有效响应) 且启用标准轮询时，读取标准只读 Mode 01 PID
+      // 以及基于 OBDb/Toyota-Yaris 验证过的 TNGA 混动/电池/空调/发动机只读信号
       if (canBusReady && enableStandardPolling) {
         await _queryStandardEngineTier1();
         if (_pollCycleCount >= 2 && _pollCycleCount % 6 == 2) {
           await _queryStandardEngineSlowTier();
+        }
+        if (_pollCycleCount >= 4 && _pollCycleCount % 6 == 4) {
+          await _queryVerifiedTngaYarisHybridTier();
         }
       }
 
@@ -948,6 +952,16 @@ class CarObdService {
     final baro = _parseStandardBaro(await sendRawCommand('0133'));
     final odo = _parseStandardOdometer(await sendRawCommand('01A6'));
 
+    // 扩展标准 Mode 01 只读 PID（连续 3 次无应答自动本趟跳过，零浪费）
+    final stft = await _queryStdPid('0106', _parseFuelTrim);
+    final ltft = await _queryStdPid('0107', _parseFuelTrim);
+    final catTemp = await _queryStdPid('013C', _parseStandardCatTemp);
+    final relThrottle = await _queryStdPid('0145', _parsePercent);
+    final pedalD = await _queryStdPid('0149', _parsePercent);
+    final pedalE = await _queryStdPid('014A', _parsePercent);
+    final cmdThrottle = await _queryStdPid('014C', _parsePercent);
+    final oilTemp = await _queryStdPid('015C', _parseStandardTemp);
+
     if (odo != null) {
       _recordOdometerForTrip(odo);
     }
@@ -955,17 +969,500 @@ class CarObdService {
     _updateTelemetry(
       (t) => t.copyWith(
         throttlePosition: throttle ?? t.throttlePosition,
+        relativeThrottlePosition: relThrottle ?? t.relativeThrottlePosition,
+        commandedThrottleActuator: cmdThrottle ?? t.commandedThrottleActuator,
+        pedalPositionD: pedalD ?? t.pedalPositionD,
+        pedalPositionE: pedalE ?? t.pedalPositionE,
         engineLoad: load ?? t.engineLoad,
         fuelLevelPercent: fuelPct ?? t.fuelLevelPercent,
         fuelLevelLiters: fuelLiters ?? t.fuelLevelLiters,
         ambientAirTemp: ambient ?? t.ambientAirTemp,
         intakeAirTemp: intake ?? t.intakeAirTemp,
+        catalystTemp: catTemp ?? t.catalystTemp,
+        engineOilTemp: oilTemp ?? t.engineOilTemp,
+        shortTermFuelTrim: stft ?? t.shortTermFuelTrim,
+        longTermFuelTrim: ltft ?? t.longTermFuelTrim,
         runTimeSeconds: runTime ?? t.runTimeSeconds,
         barometricPressureKpa: baro ?? t.barometricPressureKpa,
         totalOdometerKm: odo ?? t.totalOdometerKm,
         lastUpdated: DateTime.now(),
       ),
     );
+  }
+
+  // 会话级未支持 PID 计数：连续 3 次无有效应答则本趟自动跳过，避免浪费总线时间
+  final Map<String, int> _pidMissCounts = <String, int>{};
+  int _verifiedTngaCycleCount = 0;
+
+  bool _shouldQueryPid(String key) => (_pidMissCounts[key] ?? 0) < 3;
+
+  void _recordPidResult(String key, bool ok) {
+    if (ok) {
+      _pidMissCounts[key] = 0;
+    } else {
+      _pidMissCounts[key] = (_pidMissCounts[key] ?? 0) + 1;
+    }
+  }
+
+  Future<T?> _queryStdPid<T>(String cmd, T? Function(String) parser) async {
+    if (!_shouldQueryPid(cmd)) return null;
+    final resp = await sendRawCommand(cmd, timeout: const Duration(milliseconds: 900));
+    final val = parser(resp);
+    _recordPidResult(cmd, val != null);
+    return val;
+  }
+
+  /// 基于 OBDb/Toyota-Yaris (MXPH10 TNGA-B) 信号库验证的只读三电与整车 ECU 轮询：
+  /// - 7D2 -> 7DA: 混动控制 ECU (SOC, HV 总压/电流/功率, MG2 转速/扭矩, 逆变器温度, 变速箱油温, VL/VH, 动能回收, 12V 电流/温度, 电池最高/最低温, 启动次数)
+  /// - 747 -> 74F: 动力电池单体监测 ECU (22182E 单体电压最高/最低/均值/压差)
+  /// - 7C4 -> 7CC: 空调 ECU (2121 车内实时温度)
+  /// - 700 -> 708: 发动机/电池传感器 ECU (221074 机油压力, 2215F7/15F8 12V 电流/温度兜底)
+  Future<void> _queryVerifiedTngaYarisHybridTier() async {
+    _verifiedTngaCycleCount++;
+    double? soc;
+    double? hvV;
+    double? hvC;
+    double? hvKw;
+    double? mg2Rpm;
+    double? mg2Tq;
+    double? mg1InvT;
+    double? mg2InvT;
+    double? transOilT;
+    double? vlV;
+    double? vhV;
+    double? regenTq;
+    double? aux12vC;
+    double? aux12vT;
+    double? hvMaxT;
+    double? hvMinT;
+    int? keyCycles;
+    double? maxCellV;
+    double? minCellV;
+    double? avgCellV;
+    double? deltaCellV;
+    double? cabinTemp;
+    double? oilPress;
+
+    Future<String?> queryDid(String ecuKey, String cmd) async {
+      final key = '$ecuKey:$cmd';
+      if (!_shouldQueryPid(key)) return null;
+      return sendRawCommand(cmd, timeout: const Duration(milliseconds: 1100));
+    }
+
+    // 1. 混动主控 ECU: 7D2 -> 7DA
+    try {
+      await sendRawCommand('ATSH7D2');
+      await sendRawCommand('ATCRA7DA');
+
+      final rSoc = await queryDid('7D2', '221F5B');
+      if (rSoc != null) {
+        soc = parseTngaYarisSoc(rSoc);
+        _recordPidResult('7D2:221F5B', soc != null);
+      }
+
+      final rHv = await queryDid('7D2', '221F9A');
+      if (rHv != null) {
+        final hv = parseTngaYarisHvBattery(rHv);
+        if (hv != null) {
+          hvV = hv.$1;
+          hvC = hv.$2;
+          hvKw = hv.$3;
+        }
+        _recordPidResult('7D2:221F9A', hv != null);
+      }
+
+      final rMotor = await queryDid('7D2', '2210A1');
+      if (rMotor != null) {
+        final m = parseTngaYarisMotor(rMotor);
+        if (m != null) {
+          mg2Rpm = m.$1;
+          mg2Tq = m.$2;
+        }
+        _recordPidResult('7D2:2210A1', m != null);
+      }
+
+      final rMg1Inv = await queryDid('7D2', '2210A4');
+      if (rMg1Inv != null) {
+        mg1InvT = parseTngaYarisTempByte(rMg1Inv, '10A4');
+        _recordPidResult('7D2:2210A4', mg1InvT != null);
+      }
+
+      final rMg2Inv = await queryDid('7D2', '2210A5');
+      if (rMg2Inv != null) {
+        mg2InvT = parseTngaYarisTempByte(rMg2Inv, '10A5');
+        _recordPidResult('7D2:2210A5', mg2InvT != null);
+      }
+
+      final rTrans = await queryDid('7D2', '221040');
+      if (rTrans != null) {
+        transOilT = parseTngaYarisTempByte(rTrans, '1040', byteOffset: 2);
+        _recordPidResult('7D2:221040', transOilT != null);
+      }
+
+      final rBoost = await queryDid('7D2', '2210B0');
+      if (rBoost != null) {
+        final b = parseTngaYarisBoostVoltages(rBoost);
+        if (b != null) {
+          vlV = b.$1;
+          vhV = b.$2;
+        }
+        _recordPidResult('7D2:2210B0', b != null);
+      }
+
+      final rRegen = await queryDid('7D2', '221069');
+      if (rRegen != null) {
+        regenTq = parseTngaYarisRegenTorque(rRegen);
+        _recordPidResult('7D2:221069', regenTq != null);
+      }
+
+      final r12C = await queryDid('7D2', '2215F7');
+      if (r12C != null) {
+        aux12vC = parseTngaYarisAux12vCurrent(r12C);
+        _recordPidResult('7D2:2215F7', aux12vC != null);
+      }
+
+      final r12T = await queryDid('7D2', '2215F8');
+      if (r12T != null) {
+        aux12vT = parseTngaYarisAux12vTemp(r12T);
+        _recordPidResult('7D2:2215F8', aux12vT != null);
+      }
+
+      final rMaxT = await queryDid('7D2', '221829');
+      if (rMaxT != null) {
+        hvMaxT = parseTngaYarisTempByte(rMaxT, '1829', offset: -50.0);
+        _recordPidResult('7D2:221829', hvMaxT != null);
+      }
+
+      final rMinT = await queryDid('7D2', '22182A');
+      if (rMinT != null) {
+        hvMinT = parseTngaYarisTempByte(rMinT, '182A', offset: -50.0);
+        _recordPidResult('7D2:22182A', hvMinT != null);
+      }
+
+      if (_verifiedTngaCycleCount == 1 || _verifiedTngaCycleCount % 4 == 0) {
+        final rKey = await queryDid('7D2', '220102');
+        if (rKey != null) {
+          keyCycles = parseTngaYarisKeyCycles(rKey);
+          _recordPidResult('7D2:220102', keyCycles != null);
+        }
+      }
+    } catch (_) {
+    } finally {
+      await sendRawCommand('ATCRA');
+      await sendRawCommand('ATSH7DF');
+    }
+
+    // 2. 低频扩展 ECU（每 ~45s 读一次：7C4 车内温度 + 747 电芯单体 + 700 机油压力/12V 兜底）
+    if (_verifiedTngaCycleCount == 1 || _verifiedTngaCycleCount % 3 == 0) {
+      // 2a. 空调 ECU: 7C4 -> 7CC (车内实时温度)
+      if (_shouldQueryPid('7C4:2121')) {
+        try {
+          await sendRawCommand('ATSH7C4');
+          await sendRawCommand('ATCRA7CC');
+          final rCabin = await sendRawCommand('2121', timeout: const Duration(milliseconds: 1100));
+          cabinTemp = parseTngaYarisCabinTemp(rCabin);
+          _recordPidResult('7C4:2121', cabinTemp != null);
+        } catch (_) {
+        } finally {
+          await sendRawCommand('ATCRA');
+          await sendRawCommand('ATSH7DF');
+        }
+      }
+
+      // 2b. 动力电池单体监测 ECU: 747 -> 74F (多帧电芯电压)
+      if (_shouldQueryPid('747:22182E')) {
+        try {
+          await sendRawCommand('ATSH747');
+          await sendRawCommand('ATCRA74F');
+          final rCells = await sendRawCommand('22182E', timeout: const Duration(milliseconds: 1800));
+          final cells = parseTngaYarisHvCellVoltages(rCells);
+          if (cells != null) {
+            maxCellV = cells.$1;
+            minCellV = cells.$2;
+            avgCellV = cells.$3;
+            deltaCellV = cells.$4;
+          }
+          _recordPidResult('747:22182E', cells != null);
+        } catch (_) {
+        } finally {
+          await sendRawCommand('ATCRA');
+          await sendRawCommand('ATSH7DF');
+        }
+      }
+
+      // 2c. 发动机/电池传感器 ECU: 700 -> 708 (机油压力 + 12V 电流/温度兜底)
+      final want700Oil = _shouldQueryPid('700:221074');
+      final want700Cur = aux12vC == null && _shouldQueryPid('700:2215F7');
+      final want700Tmp = aux12vT == null && _shouldQueryPid('700:2215F8');
+      if (want700Oil || want700Cur || want700Tmp) {
+        try {
+          await sendRawCommand('ATSH700');
+          await sendRawCommand('ATCRA708');
+          if (want700Oil) {
+            final rOil = await sendRawCommand('221074', timeout: const Duration(milliseconds: 1100));
+            oilPress = parseTngaYarisOilPressure(rOil);
+            _recordPidResult('700:221074', oilPress != null);
+          }
+          if (want700Cur) {
+            final rC = await sendRawCommand('2215F7', timeout: const Duration(milliseconds: 1100));
+            aux12vC = parseTngaYarisAux12vCurrent(rC);
+            _recordPidResult('700:2215F7', aux12vC != null);
+          }
+          if (want700Tmp) {
+            final rT = await sendRawCommand('2215F8', timeout: const Duration(milliseconds: 1100));
+            aux12vT = parseTngaYarisAux12vTemp(rT);
+            _recordPidResult('700:2215F8', aux12vT != null);
+          }
+        } catch (_) {
+        } finally {
+          await sendRawCommand('ATCRA');
+          await sendRawCommand('ATSH7DF');
+        }
+      }
+    }
+
+    final temps = <double>[];
+    if (hvMinT != null) temps.add(hvMinT);
+    if (hvMaxT != null) temps.add(hvMaxT);
+
+    _updateTelemetry(
+      (t) => t.copyWith(
+        batterySoc: soc ?? t.batterySoc,
+        batteryVoltage: hvV ?? t.batteryVoltage,
+        batteryCurrent: hvC ?? t.batteryCurrent,
+        batteryPowerKw: hvKw ?? t.batteryPowerKw,
+        mg2Rpm: mg2Rpm ?? t.mg2Rpm,
+        mg2Torque: mg2Tq ?? t.mg2Torque,
+        mg1InverterTemp: mg1InvT ?? t.mg1InverterTemp,
+        mg2InverterTemp: mg2InvT ?? t.mg2InverterTemp,
+        transaxleOilTemp: transOilT ?? t.transaxleOilTemp,
+        voltageBeforeBoost: vlV ?? t.voltageBeforeBoost,
+        voltageAfterBoost: vhV ?? t.voltageAfterBoost,
+        regenBrakingTorque: regenTq ?? t.regenBrakingTorque,
+        aux12vCurrent: aux12vC ?? t.aux12vCurrent,
+        aux12vTemp: aux12vT ?? t.aux12vTemp,
+        batteryTemperatures: temps.isNotEmpty ? temps : t.batteryTemperatures,
+        keyCycles: keyCycles ?? t.keyCycles,
+        maxCellVoltage: maxCellV ?? t.maxCellVoltage,
+        minCellVoltage: minCellV ?? t.minCellVoltage,
+        avgCellVoltage: avgCellV ?? t.avgCellVoltage,
+        cellDeltaVoltage: deltaCellV ?? t.cellDeltaVoltage,
+        cabinTemp: cabinTemp ?? t.cabinTemp,
+        engineOilPressure: oilPress ?? t.engineOilPressure,
+        lastUpdated: DateTime.now(),
+      ),
+    );
+  }
+
+  /// Extracts raw payload bytes after [positivePrefixHex] (e.g. `'621F5B'` or `'6121'`)
+  /// from either a single-frame or ISO-TP multi-frame ELM327 response.
+  /// Rejects negative responses (`7F ...`) and non-hex error strings (`NO DATA`, `ERROR`, etc.).
+  List<int>? extractUdsPayloadBytes(String rawResp, String positivePrefixHex) {
+    final upper = rawResp.toUpperCase();
+    if (upper.isEmpty ||
+        upper.contains('NO DATA') ||
+        upper.contains('STOPPED') ||
+        upper.contains('ERROR') ||
+        upper.contains('UNABLE TO CONNECT') ||
+        upper.contains('TIMEOUT')) {
+      return null;
+    }
+    final prefix = positivePrefixHex.toUpperCase();
+    final buf = StringBuffer();
+    for (final rawLine in upper.split(RegExp(r'[\r\n]+'))) {
+      var line = rawLine.trim();
+      if (line.isEmpty || line.startsWith('SEARCHING') || line.startsWith('BUS ')) {
+        continue;
+      }
+      // Strip ISO-TP multi-frame line index prefix (e.g. "0:", "1:", "2:")
+      line = line.replaceFirst(RegExp(r'^[0-9A-F]{1,2}:'), '').trim();
+      // Skip standalone ISO-TP total-length header lines (e.g. "018", "0C2")
+      final compact = line.replaceAll(RegExp(r'[^0-9A-F]'), '');
+      if (compact.length == 3 && !compact.contains(prefix)) {
+        continue;
+      }
+      // Strip optional 3-nibble CAN response header (e.g. "7DA", "74F", "7CC", "708") if headers are on
+      if (compact.length >= 5 &&
+          (compact.startsWith('7DA') ||
+              compact.startsWith('74F') ||
+              compact.startsWith('7CC') ||
+              compact.startsWith('708') ||
+              compact.startsWith('7C8') ||
+              compact.startsWith('7E8') ||
+              compact.startsWith('7EA'))) {
+        // After 3-char CAN ID comes PCI length/seq byte (2 hex chars) on single/first frame
+        buf.write(compact.substring(3));
+      } else {
+        buf.write(compact);
+      }
+    }
+    final hex = buf.toString();
+    // Reject negative UDS response (7F <svc> <nrc>)
+    if (RegExp(r'7F(21|22)[0-9A-F]{2}').hasMatch(hex) && !hex.contains(prefix)) {
+      return null;
+    }
+    final idx = hex.indexOf(prefix);
+    if (idx < 0) return null;
+    final dataHex = hex.substring(idx + prefix.length);
+    if (dataHex.length < 2) return null;
+    final byteCount = dataHex.length ~/ 2;
+    final out = <int>[];
+    for (var i = 0; i < byteCount; i++) {
+      final b = int.tryParse(dataHex.substring(i * 2, i * 2 + 2), radix: 16);
+      if (b == null) break;
+      out.add(b);
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  /// 7D2 / 22 1F5B: YARIS_SOC = byte0 * 100 / 255 (%)
+  double? parseTngaYarisSoc(String resp) {
+    final b = extractUdsPayloadBytes(resp, '621F5B');
+    if (b == null || b.isEmpty) return null;
+    final pct = (b[0] * 100.0) / 255.0;
+    return (pct >= 0 && pct <= 100) ? double.parse(pct.toStringAsFixed(1)) : null;
+  }
+
+  /// 7D2 / 22 1F9A:
+  /// - YARIS_HVBAT_V (bytes 2..3, u16): u16 * 156.25 / 10000 (V)
+  /// - YARIS_HVBAT_C (bytes 4..5, i16 signed): i16 / 10.0 (A)
+  /// Returns (voltage, current, powerKw).
+  (double, double, double)? parseTngaYarisHvBattery(String resp) {
+    final b = extractUdsPayloadBytes(resp, '621F9A');
+    if (b == null || b.length < 6) return null;
+    final rawV = (b[2] << 8) | b[3];
+    final voltage = (rawV * 156.25) / 10000.0;
+    var rawC = (b[4] << 8) | b[5];
+    if (rawC >= 0x8000) rawC -= 0x10000;
+    final current = rawC / 10.0;
+    if (voltage < 50.0 || voltage > 450.0) return null;
+    final powerKw = (voltage * current) / 1000.0;
+    return (
+      double.parse(voltage.toStringAsFixed(1)),
+      double.parse(current.toStringAsFixed(1)),
+      double.parse(powerKw.toStringAsFixed(2)),
+    );
+  }
+
+  /// 7D2 / 22 10A1:
+  /// - YARIS_RPM_7D2 (bytes 0..1, u16): u16 - 32768 (rpm)
+  /// - YARIS_TQ (bytes 6..7, u16): u16 / 8.0 - 4096.0 (Nm)
+  (double, double)? parseTngaYarisMotor(String resp) {
+    final b = extractUdsPayloadBytes(resp, '6210A1');
+    if (b == null || b.length < 8) return null;
+    final rpm = (((b[0] << 8) | b[1]) - 32768).toDouble();
+    final tq = (((b[6] << 8) | b[7]) / 8.0) - 4096.0;
+    if (rpm.abs() > 20000 || tq.abs() > 1000) return null;
+    return (rpm, double.parse(tq.toStringAsFixed(1)));
+  }
+
+  /// 7D2 single-byte temperatures:
+  /// - 22 10A4 (MG1 inverter, byte 0, -40°C)
+  /// - 22 10A5 (MG2 inverter, byte 0, -40°C)
+  /// - 22 1040 (Transaxle oil, byte 2, -40°C)
+  /// - 22 1829 / 22 182A (HV battery max/min, byte 0, -50°C)
+  double? parseTngaYarisTempByte(
+    String resp,
+    String didHex, {
+    int byteOffset = 0,
+    double offset = -40.0,
+  }) {
+    final b = extractUdsPayloadBytes(resp, '62${didHex.toUpperCase()}');
+    if (b == null || b.length <= byteOffset) return null;
+    final val = b[byteOffset] + offset;
+    return (val >= -50.0 && val <= 200.0) ? val : null;
+  }
+
+  /// 7D2 / 22 10B0: VL (bytes 0..1) / 2.0, VH (bytes 2..3) / 2.0 (V)
+  (double, double)? parseTngaYarisBoostVoltages(String resp) {
+    final b = extractUdsPayloadBytes(resp, '6210B0');
+    if (b == null || b.length < 4) return null;
+    final vl = ((b[0] << 8) | b[1]) / 2.0;
+    final vh = ((b[2] << 8) | b[3]) / 2.0;
+    if (vl < 0 || vl > 1000 || vh < 0 || vh > 1000) return null;
+    return (vl, vh);
+  }
+
+  /// 7D2 / 22 1069: actual motor regen brake torque (bytes 2..3): u16 / 8.0 - 4096.0
+  double? parseTngaYarisRegenTorque(String resp) {
+    final b = extractUdsPayloadBytes(resp, '621069');
+    if (b == null || b.length < 4) return null;
+    final val = (((b[2] << 8) | b[3]) / 8.0) - 4096.0;
+    return val.abs() <= 1000 ? double.parse(val.toStringAsFixed(1)) : null;
+  }
+
+  /// 7D2 or 700 / 22 15F7: 12V aux battery current (bytes 0..1): u16 * 38.147 / 10000 - 125 (A)
+  double? parseTngaYarisAux12vCurrent(String resp) {
+    final b = extractUdsPayloadBytes(resp, '6215F7');
+    if (b == null || b.length < 2) return null;
+    final raw = (b[0] << 8) | b[1];
+    final amps = (raw * 38.147) / 10000.0 - 125.0;
+    return amps.abs() <= 150 ? double.parse(amps.toStringAsFixed(1)) : null;
+  }
+
+  /// 7D2 or 700 / 22 15F8: 12V aux battery temperature (bytes 0..1): u16 / 10.0 - 40.0 (°C)
+  double? parseTngaYarisAux12vTemp(String resp) {
+    final b = extractUdsPayloadBytes(resp, '6215F8');
+    if (b == null || b.length < 2) return null;
+    final raw = (b[0] << 8) | b[1];
+    final temp = raw / 10.0 - 40.0;
+    return (temp >= -40.0 && temp <= 120.0) ? double.parse(temp.toStringAsFixed(1)) : null;
+  }
+
+  /// 7D2 / 22 0102: Key cycle count (bytes 0..1, u16)
+  int? parseTngaYarisKeyCycles(String resp) {
+    final b = extractUdsPayloadBytes(resp, '620102');
+    if (b == null || b.length < 2) return null;
+    return (b[0] << 8) | b[1];
+  }
+
+  /// 747 / 22 182E: HV battery cell voltages (16-bit unsigned * 5.0 / 65535.0 V per cell).
+  /// Filters out empty/unpopulated slots (<= 0.5V or >= 4.95V) and returns (max, min, avg, delta).
+  (double, double, double, double)? parseTngaYarisHvCellVoltages(String resp) {
+    final b = extractUdsPayloadBytes(resp, '62182E');
+    if (b == null || b.length < 4) return null;
+    final cells = <double>[];
+    for (var i = 0; i + 1 < b.length; i += 2) {
+      final raw = (b[i] << 8) | b[i + 1];
+      final v = (raw * 5.0) / 65535.0;
+      if (v >= 1.5 && v <= 4.6) {
+        cells.add(v);
+      }
+    }
+    if (cells.length < 2) return null;
+    var hi = cells.first;
+    var lo = cells.first;
+    var sum = 0.0;
+    for (final v in cells) {
+      if (v > hi) hi = v;
+      if (v < lo) lo = v;
+      sum += v;
+    }
+    final avg = sum / cells.length;
+    final delta = hi - lo;
+    return (
+      double.parse(hi.toStringAsFixed(3)),
+      double.parse(lo.toStringAsFixed(3)),
+      double.parse(avg.toStringAsFixed(3)),
+      double.parse(delta.toStringAsFixed(3)),
+    );
+  }
+
+  /// 7C4 / 21 21: YARIS_CABIN_T = byte0 * 63.75 / 255.0 - 6.5 (°C)
+  double? parseTngaYarisCabinTemp(String resp) {
+    final b = extractUdsPayloadBytes(resp, '6121');
+    if (b == null || b.isEmpty) return null;
+    final temp = (b[0] * 63.75) / 255.0 - 6.5;
+    return (temp >= -20.0 && temp <= 70.0) ? double.parse(temp.toStringAsFixed(1)) : null;
+  }
+
+  /// 700 / 22 1074: YARIS_EOP = u16 * 10.0 / 128.0 (kPa)
+  double? parseTngaYarisOilPressure(String resp) {
+    final b = extractUdsPayloadBytes(resp, '621074');
+    if (b == null || b.length < 2) return null;
+    final raw = (b[0] << 8) | b[1];
+    final kpa = (raw * 10.0) / 128.0;
+    return (kpa >= 0.0 && kpa <= 1500.0) ? double.parse(kpa.toStringAsFixed(1)) : null;
   }
 
   // Tier 2: 丰田混动 (支持 TNGA Mode 22 DID 与老款 Mode 21)

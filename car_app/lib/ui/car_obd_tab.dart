@@ -323,7 +323,10 @@ class _CarObdTabState extends State<CarObdTab> {
                             metrics: [
                               _MetricPair('12V 蓄电池', _fmt(tel.aux12vVoltage, 'V', decimals: 2)),
                               _MetricPair('变速箱油温', _fmtInt(tel.transaxleOilTemp, '°C')),
-                              _MetricPair('车外温度', _fmtInt(tel.ambientAirTemp, '°C')),
+                              _MetricPair(
+                                '车内 / 车外',
+                                '${_fmtInt(tel.cabinTemp, "°C")} / ${_fmtInt(tel.ambientAirTemp, "°C")}',
+                              ),
                               _MetricPair(
                                 '节气门开度',
                                 tel.throttlePosition != null
