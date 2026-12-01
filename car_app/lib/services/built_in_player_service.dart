@@ -38,10 +38,9 @@ class BuiltInPlayerService {
   factory BuiltInPlayerService() => _instance;
   BuiltInPlayerService._internal();
 
-  final AudioPlayer _player = AudioPlayer();
+  final AudioPlayer _player = AudioPlayer(handleInterruptions: false);
   AudioPlayer get player => _player;
   AudioPlayer? _sfxPlayer;
-  AudioPlayer? _djSfxPlayer;
 
   bool _isInitialized = false;
   bool get isInitialized => _isInitialized;
@@ -228,19 +227,25 @@ class BuiltInPlayerService {
       final session = await AudioSession.instance;
       await session.configure(const AudioSessionConfiguration.music());
 
-      // Listen to audio focus interruptions (e.g. NAVITIME voice guidance ducking or pause)
+      // Listen to audio focus interruptions (single unified handler; just_audio's internal
+      // interruption handler is disabled so duck/unduck never double-attenuate or race volume).
+      session.becomingNoisyEventStream.listen((_) {
+        debugPrint('[BuiltInPlayer] Audio output became noisy -> pausing');
+        unawaited(_player.pause());
+      });
       session.interruptionEventStream.listen((event) {
         debugPrint('[BuiltInPlayer] Audio focus interruption event: begin=${event.begin}, type=${event.type}');
         if (event.begin) {
-          _resumeAfterInterruption = _player.playing;
           switch (event.type) {
             case AudioInterruptionType.duck:
-              debugPrint('[BuiltInPlayer] Audio focus ducking');
-              _setOsFocusDuck(true);
-              unawaited(_applyMusicVolume());
+              // Android 12+ PlaybackActivityMonitor already ducks USAGE_MEDIA at the OS mixer
+              // level. Do NOT apply a second software attenuation here (avoids double-ducking
+              // into inaudibility when NAVITIME requests transient focus).
+              debugPrint('[BuiltInPlayer] OS focus duck noted (handled by OS mixer, skipping double-duck)');
               break;
             case AudioInterruptionType.pause:
             case AudioInterruptionType.unknown:
+              _resumeAfterInterruption = _player.playing;
               debugPrint('[BuiltInPlayer] Audio focus pause interruption.');
               _player.pause();
               break;
@@ -248,7 +253,7 @@ class BuiltInPlayerService {
         } else {
           switch (event.type) {
             case AudioInterruptionType.duck:
-              debugPrint('[BuiltInPlayer] Audio focus unduck');
+              debugPrint('[BuiltInPlayer] OS focus unduck noted');
               _setOsFocusDuck(false);
               unawaited(_applyMusicVolume());
               break;
@@ -553,41 +558,6 @@ class BuiltInPlayerService {
     }
   }
 
-  /// Plays a short DJ sound effect overlaid on top of current music without interfering with AI TTS.
-  Future<void> playSoundEffect(String sfxUrl) async {
-    if (sfxUrl.trim().isEmpty || _voiceDuckActive) return;
-    try {
-      String fullUrl = sfxUrl.trim();
-      if (fullUrl.startsWith('/') && _currentBaseUrl.isNotEmpty) {
-        fullUrl = '$_currentBaseUrl$fullUrl';
-      }
-      final resolved = InAppAudioStreamProxy().resolveStreamUrl(
-        fullUrl,
-        token: _currentDeviceToken,
-      );
-      _djSfxPlayer ??= AudioPlayer(
-        handleInterruptions: false,
-        androidApplyAudioAttributes: false,
-      );
-      final prevVol = _currentVolume;
-      final duckVol = (prevVol * 0.45).clamp(0.05, 1.0);
-      if (_player.playing && !_voiceDuckActive) {
-        await _player.setVolume(duckVol);
-      }
-      await _djSfxPlayer!.setVolume((prevVol * 1.35).clamp(0.35, 1.0));
-      await _djSfxPlayer!.setAudioSource(AudioSource.uri(Uri.parse(resolved)));
-      await _djSfxPlayer!.play();
-      // Restore music volume via unified state machine (never overrides active AI voice duck)
-      unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 1800), () async {
-          await _applyMusicVolume();
-        }),
-      );
-    } catch (e) {
-      debugPrint('[BuiltInPlayer] SFX playback note: $e');
-    }
-  }
-
   /// Ducks music volume while the driver is speaking to the AI assistant.
   Future<void> duckForVoiceInput() async {
     _setVoiceDuck(true);
@@ -656,12 +626,26 @@ class BuiltInPlayerService {
         token: effectiveToken,
       );
 
-      // Disable AudioSession interruption handling on _sfxPlayer so it NEVER fights
-      // _player for audio focus or gets ducked to 50% by CAR NAVITIME / Android focus events.
-      _sfxPlayer ??= AudioPlayer(
-        handleInterruptions: false,
-        androidApplyAudioAttributes: false,
-      );
+      // Configure _sfxPlayer with CONTENT_TYPE_SPEECH + USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+      // and disable handleInterruptions/handleAudioSessionActivation so Android 12+
+      // PlaybackActivityMonitor skips it during any media auto-ducking and it never fights _player.
+      if (_sfxPlayer == null) {
+        _sfxPlayer = AudioPlayer(
+          handleInterruptions: false,
+          androidApplyAudioAttributes: false,
+          handleAudioSessionActivation: false,
+        );
+        try {
+          await _sfxPlayer!.setAndroidAudioAttributes(
+            const AndroidAudioAttributes(
+              contentType: AndroidAudioContentType.speech,
+              usage: AndroidAudioUsage.assistanceNavigationGuidance,
+            ),
+          );
+        } catch (e) {
+          debugPrint('[BuiltInPlayer] setAndroidAudioAttributes note: $e');
+        }
+      }
 
       // Reset prior clip and PRELOAD the new TTS clip BEFORE ducking music so
       // network/decode failures NEVER cause silent ducking with no voice playback.

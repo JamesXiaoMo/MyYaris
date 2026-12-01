@@ -263,7 +263,39 @@ class NavitimeGuideService extends ChangeNotifier {
     return cleaned;
   }
 
-  /// Pure helper to build a concise Chinese prompt for ONLY the next intersection + two-ahead.
+  /// Detects whether the immediate next guidance point is actually the final destination
+  /// or a waypoint, so we NEVER say "到目的地直行".
+  static String? detectArrivalKind({
+    required String nextDestName,
+    required int? nextDestMeters,
+    required int? remainingMeters,
+    required String twoAheadDistText,
+    required String twoAheadDir,
+  }) {
+    if (nextDestName.contains('経由地') || nextDestName.contains('途经点')) {
+      return 'waypoint';
+    }
+    if (nextDestName.contains('目的地') ||
+        nextDestName.contains('到着') ||
+        nextDestName.contains('ゴール')) {
+      return 'destination';
+    }
+    final hasTwoAhead = twoAheadDistText.trim().isNotEmpty || twoAheadDir.trim().isNotEmpty;
+    if (!hasTwoAhead &&
+        remainingMeters != null &&
+        nextDestMeters != null &&
+        remainingMeters > 0 &&
+        remainingMeters <= 1500) {
+      final tolerance = (remainingMeters * 0.15).round().clamp(80, 250);
+      if ((remainingMeters - nextDestMeters).abs() <= tolerance) {
+        return 'destination';
+      }
+    }
+    return null;
+  }
+
+  /// Pure helper to build a concise Chinese prompt for ONLY the next intersection + two-ahead,
+  /// with dedicated destination/waypoint phrasing that never appends "直行".
   static String buildNextManeuverPrompt({
     required String nextDestName,
     required int? nextDestMeters,
@@ -273,13 +305,32 @@ class NavitimeGuideService extends ChangeNotifier {
     required String twoAheadDir,
     required String traffic,
     required bool isPassedNewIntersection,
+    String? arrivalKind,
+    bool isCloseApproach = false,
   }) {
+    if (arrivalKind == 'destination') {
+      if (isCloseApproach || (nextDestMeters != null && nextDestMeters <= 250)) {
+        return '即将到达目的地，请注意靠边。';
+      }
+      final distCn =
+          nextDestMeters != null ? '前方${formatDistanceChinese(nextDestMeters)}' : '前方';
+      return '$distCn到达目的地。';
+    }
+    if (arrivalKind == 'waypoint') {
+      if (isCloseApproach || (nextDestMeters != null && nextDestMeters <= 250)) {
+        return '即将到达途经点。';
+      }
+      final distCn =
+          nextDestMeters != null ? '前方${formatDistanceChinese(nextDestMeters)}' : '前方';
+      return '$distCn到达途经点。';
+    }
+
     final parts = <String>[];
     final prefix = isPassedNewIntersection ? '下一路口，' : '';
     final distCn =
         nextDestMeters != null ? '前方${formatDistanceChinese(nextDestMeters)}' : '前方';
     final place = nextDestName.isNotEmpty ? '在$nextDestName' : '';
-    final action = nextTurnDir.isNotEmpty ? nextTurnDir : '直行';
+    final action = nextTurnDir.isNotEmpty ? nextTurnDir : '继续前行';
 
     if (place.isNotEmpty) {
       parts.add('$prefix$distCn$place$action');
@@ -342,6 +393,16 @@ class NavitimeGuideService extends ChangeNotifier {
     final twoAheadDistText = (snap['two_ahead_distance'] ?? '').toString().trim();
     final twoAheadMeters = parseDistanceMeters(twoAheadDistText);
     final twoAheadDir = (snap['two_ahead_direction'] ?? '').toString().trim();
+    final remainingDistText = (snap['remaining_distance_km'] ?? '').toString().trim();
+    final remainingMeters = parseDistanceMeters(remainingDistText);
+
+    final arrivalKind = detectArrivalKind(
+      nextDestName: nextDestName,
+      nextDestMeters: nextDestMeters,
+      remainingMeters: remainingMeters,
+      twoAheadDistText: twoAheadDistText,
+      twoAheadDir: twoAheadDir,
+    );
 
     // Only inspect the immediate next intersection item (never read 2nd/3rd/4th intersections ahead)
     final rawItems = snap['upcoming_intersections'];
@@ -377,12 +438,17 @@ class NavitimeGuideService extends ChangeNotifier {
         : '';
     final traffic = (nextItem?['traffic'] ?? 'unknown').toString();
 
-    final hasNextInfo = nextDestName.isNotEmpty ||
+    final hasNextInfo = arrivalKind != null ||
+        nextDestName.isNotEmpty ||
         (nextTurnDir.isNotEmpty && nextTurnDir != '直行') ||
         laneText.isNotEmpty;
 
     if (hasNextInfo) {
-      final maneuverId = '$nextDestName|$nextTurnDir';
+      // Do NOT include nextTurnDir in maneuverId so arrow classifier jitter between
+      // left/slight-left never falsely triggers "下一路口" repeatedly.
+      final maneuverId = arrivalKind != null
+          ? 'arrival:$arrivalKind'
+          : (nextDestName.isNotEmpty ? nextDestName : 'unnamed_turn');
       final distanceResetUpward = _lastNextDestMeters != null &&
           nextDestMeters != null &&
           _lastNextDestMeters! <= 350 &&
@@ -415,15 +481,19 @@ class NavitimeGuideService extends ChangeNotifier {
             twoAheadDir: twoAheadDir,
             traffic: traffic,
             isPassedNewIntersection: isNewIntersection,
+            arrivalKind: arrivalKind,
+            isCloseApproach: false,
           );
           _speak(storage, text);
           return;
         }
       }
 
-      // 3. Close-approach reminder right before the turn (or when lane info appears late)
+      // 3. Close-approach reminder right before the turn (or arrival)
       if (nextDestMeters != null && nextDestMeters <= finalMeters) {
-        final nearKey = 'next_near:$_maneuverEpoch:$maneuverId:$laneText';
+        final nearKey = arrivalKind != null
+            ? 'next_near:$_maneuverEpoch:$maneuverId'
+            : 'next_near:$_maneuverEpoch:$maneuverId:$laneText';
         if (!_announcedKeys.contains(nearKey) &&
             _canAnnounceNow(minGap: const Duration(seconds: 10))) {
           _rememberKey(nearKey);
@@ -436,6 +506,8 @@ class NavitimeGuideService extends ChangeNotifier {
             twoAheadDir: twoAheadDir,
             traffic: traffic,
             isPassedNewIntersection: false,
+            arrivalKind: arrivalKind,
+            isCloseApproach: true,
           );
           _speak(storage, text);
           return;
@@ -492,12 +564,12 @@ class NavitimeGuideService extends ChangeNotifier {
   static int? parseDistanceMeters(String raw) {
     final s = raw.trim().toLowerCase().replaceAll(',', '');
     if (s.isEmpty) return null;
-    final kmMatch = RegExp(r'^(\d+(?:\.\d+)?)\s*km$').firstMatch(s);
+    final kmMatch = RegExp(r'(\d+(?:\.\d+)?)\s*km').firstMatch(s);
     if (kmMatch != null) {
       final v = double.tryParse(kmMatch.group(1)!);
       return v != null ? (v * 1000).round() : null;
     }
-    final mMatch = RegExp(r'^(\d+(?:\.\d+)?)\s*m$').firstMatch(s);
+    final mMatch = RegExp(r'(\d+(?:\.\d+)?)\s*m(?![a-z])').firstMatch(s);
     if (mMatch != null) {
       final v = double.tryParse(mMatch.group(1)!);
       return v?.round();

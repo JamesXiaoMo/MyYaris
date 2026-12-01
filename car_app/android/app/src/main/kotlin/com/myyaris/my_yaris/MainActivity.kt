@@ -435,31 +435,49 @@ class MainActivity : AudioServiceActivity() {
                 queued = offlineTtsPending.toList()
                 offlineTtsPending.clear()
                 if (status == android.speech.tts.TextToSpeech.SUCCESS && engine != null) {
-                    val langRes = engine.setLanguage(java.util.Locale.SIMPLIFIED_CHINESE)
+                    var langRes = engine.setLanguage(java.util.Locale.SIMPLIFIED_CHINESE)
                     if (langRes == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
                         langRes == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
                     ) {
-                        engine.setLanguage(java.util.Locale.CHINESE)
+                        langRes = engine.setLanguage(java.util.Locale.CHINESE)
                     }
-                    engine.setSpeechRate(1.05f)
-                    engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {}
-                        override fun onDone(utteranceId: String?) {
-                            utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(true) }
+                    val zhSupported = langRes != android.speech.tts.TextToSpeech.LANG_MISSING_DATA &&
+                        langRes != android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
+                    if (!zhSupported) {
+                        android.util.Log.w("MyYaris", "Offline Chinese TTS voice data missing; skipping silent playback")
+                        try {
+                            engine.shutdown()
+                        } catch (_: Exception) {
                         }
-                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                            utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
-                        }
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
-                        }
-                        override fun onError(utteranceId: String?, errorCode: Int) {
-                            utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
-                        }
-                    })
-                    offlineTts = engine
-                    offlineTtsReady = true
+                        offlineTts = null
+                        offlineTtsReady = false
+                    } else {
+                        engine.setAudioAttributes(
+                            android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        engine.setSpeechRate(1.05f)
+                        engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {}
+                            override fun onDone(utteranceId: String?) {
+                                utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(true) }
+                            }
+                            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                                utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
+                            }
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                utteranceId?.let { offlineTtsCallbacks.remove(it)?.invoke(false) }
+                            }
+                        })
+                        offlineTts = engine
+                        offlineTtsReady = true
+                    }
                 } else {
                     try {
                         engine?.shutdown()

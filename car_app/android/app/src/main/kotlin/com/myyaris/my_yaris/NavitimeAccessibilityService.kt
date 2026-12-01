@@ -16,6 +16,9 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -472,33 +475,127 @@ class NavitimeAccessibilityService : AccessibilityService() {
         val h = r.height()
         if (w < 8 || h < 8) return ""
 
-        val midY = h / 2
-        var topXSum = 0.0
-        var topCount = 0
-        var botXSum = 0.0
-        var botCount = 0
+        // 1. Collect bright arrow foreground pixels and compute tight foreground bounding box
+        val xs = ArrayList<Int>(w * h / 4)
+        val ys = ArrayList<Int>(w * h / 4)
+        var minX = w
+        var maxX = -1
+        var minY = h
+        var maxY = -1
         for (py in 0 until h) {
             val rowOff = py * w
             for (px in 0 until w) {
                 val c = pixels[rowOff + px]
                 if (Color.red(c) > 200 && Color.green(c) > 200 && Color.blue(c) > 200) {
-                    val nx = px.toDouble() / w
-                    if (py < midY) {
-                        topXSum += nx; topCount++
-                    } else {
-                        botXSum += nx; botCount++
-                    }
+                    xs.add(px)
+                    ys.add(py)
+                    if (px < minX) minX = px
+                    if (px > maxX) maxX = px
+                    if (py < minY) minY = py
+                    if (py > maxY) maxY = py
                 }
             }
         }
-        if (topCount < 6 || botCount < 6) return ""
-        val delta = (topXSum / topCount) - (botXSum / botCount)
+        val count = xs.size
+        if (count < 14) return ""
+        val bw = (maxX - minX + 1).coerceAtLeast(1)
+        val bh = (maxY - minY + 1).coerceAtLeast(1)
+
+        // 2. Base point B = mean of bottom 10% rows of the arrow stem
+        val baseCutoffY = maxY - (bh * 0.10).coerceAtLeast(1.0)
+        var bxSum = 0.0
+        var bySum = 0.0
+        var bCount = 0
+        for (i in 0 until count) {
+            if (ys[i] >= baseCutoffY) {
+                bxSum += xs[i]
+                bySum += ys[i]
+                bCount++
+            }
+        }
+        if (bCount == 0) return ""
+        val bx = bxSum / bCount
+        val by = bySum / bCount
+
+        // 3. Tip point T = mean of top-K (K=6) foreground pixels farthest from base B
+        val k = 6.coerceAtMost(count)
+        val topIdx = IntArray(k) { -1 }
+        val topDist = DoubleArray(k) { -1.0 }
+        for (i in 0 until count) {
+            val d = hypot(xs[i] - bx, ys[i] - by)
+            if (d > topDist[k - 1]) {
+                var pos = k - 1
+                while (pos > 0 && d > topDist[pos - 1]) {
+                    topDist[pos] = topDist[pos - 1]
+                    topIdx[pos] = topIdx[pos - 1]
+                    pos--
+                }
+                topDist[pos] = d
+                topIdx[pos] = i
+            }
+        }
+        var txSum = 0.0
+        var tySum = 0.0
+        var tCount = 0
+        for (idx in topIdx) {
+            if (idx >= 0) {
+                txSum += xs[idx]
+                tySum += ys[idx]
+                tCount++
+            }
+        }
+        if (tCount == 0) return ""
+        val tx = txSum / tCount
+        val ty = tySum / tCount
+
+        // 4. Arrow-head interior centroid C = mean of foreground pixels within 0.30*max(bw,bh) of T
+        val headRadius = 0.30 * maxOf(bw, bh)
+        var cxSum = 0.0
+        var cySum = 0.0
+        var cCount = 0
+        for (i in 0 until count) {
+            if (hypot(xs[i] - tx, ys[i] - ty) <= headRadius) {
+                cxSum += xs[i]
+                cySum += ys[i]
+                cCount++
+            }
+        }
+        if (cCount < 4) return ""
+        val cx = cxSum / cCount
+        val cy = cySum / cCount
+
+        // 5. Pointing angle theta in degrees: 0 = straight up, -90 = pure left, +90 = pure right
+        val thetaDeg = Math.toDegrees(atan2(tx - cx, cy - ty))
+        val absTheta = abs(thetaDeg)
+
+        // 6. Edge-tip vertical position tie-breaker for the 55..75 deg ambiguous zone:
+        // 45-deg slight-left/right arrow reaches top corner (edgeYNorm < 0.28),
+        // while 90-deg left/right turn has its horizontal arm in the middle band (edgeYNorm >= 0.28).
+        val isLeft = thetaDeg < 0
+        var edgeYSum = 0.0
+        var edgeCount = 0
+        val edgeThresh = (bw * 0.08).coerceAtLeast(1.0)
+        for (i in 0 until count) {
+            val match = if (isLeft) (xs[i] <= minX + edgeThresh) else (xs[i] >= maxX - edgeThresh)
+            if (match) {
+                edgeYSum += (ys[i] - minY).toDouble() / bh
+                edgeCount++
+            }
+        }
+        val edgeYNorm = if (edgeCount > 0) edgeYSum / edgeCount else 0.5
+
         return when {
-            delta <= -0.18 -> "左转"
-            delta <= -0.07 -> "向左前方行驶"
-            delta >= 0.18 -> "右转"
-            delta >= 0.07 -> "向右前方行驶"
-            else -> "直行"
+            absTheta < 20.0 -> "直行"
+            absTheta > 135.0 -> "掉头"
+            absTheta in 55.0..75.0 -> {
+                if (edgeYNorm < 0.28) {
+                    if (isLeft) "向左前方行驶" else "向右前方行驶"
+                } else {
+                    if (isLeft) "左转" else "右转"
+                }
+            }
+            absTheta < 55.0 -> if (isLeft) "向左前方行驶" else "向右前方行驶"
+            else -> if (isLeft) "左转" else "右转"
         }
     }
 

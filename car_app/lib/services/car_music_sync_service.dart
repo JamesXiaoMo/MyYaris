@@ -808,7 +808,7 @@ class CarMusicSyncService {
           final sfxUrl = params['sfx_url']?.toString() ??
               (params['sfx_id'] != null ? '/api/v1/dj/sfx/${params['sfx_id']}.wav' : '');
           if (sfxUrl.isNotEmpty) {
-            unawaited(_playerService.playSoundEffect(sfxUrl));
+            debugPrint('[CarMusicSync] DJ SFX ignored (disabled for clean car audio stability)');
           }
           break;
 

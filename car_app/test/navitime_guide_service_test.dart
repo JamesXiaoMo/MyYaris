@@ -60,4 +60,70 @@ void main() {
     expect(NavitimeGuideService.isOver150PercentSpeedLimit(120.0, 80), isFalse);
     expect(NavitimeGuideService.isOver150PercentSpeedLimit(121.0, 80), isTrue);
   });
+
+  test('detectArrivalKind and buildNextManeuverPrompt never say 到目的地直行', () {
+    expect(NavitimeGuideService.parseDistanceMeters('残り 350m'), 350);
+    expect(NavitimeGuideService.parseDistanceMeters('残り 1.2km'), 1200);
+
+    final byName = NavitimeGuideService.detectArrivalKind(
+      nextDestName: '目的地付近',
+      nextDestMeters: 400,
+      remainingMeters: 420,
+      twoAheadDistText: '',
+      twoAheadDir: '',
+    );
+    expect(byName, 'destination');
+
+    final byDist = NavitimeGuideService.detectArrivalKind(
+      nextDestName: '',
+      nextDestMeters: 350,
+      remainingMeters: 380,
+      twoAheadDistText: '',
+      twoAheadDir: '',
+    );
+    expect(byDist, 'destination');
+
+    final farPrompt = NavitimeGuideService.buildNextManeuverPrompt(
+      nextDestName: '目的地',
+      nextDestMeters: 400,
+      nextTurnDir: '直行',
+      laneText: '请走最左侧车道',
+      twoAheadMeters: null,
+      twoAheadDir: '',
+      traffic: 'smooth',
+      isPassedNewIntersection: false,
+      arrivalKind: 'destination',
+      isCloseApproach: false,
+    );
+    expect(farPrompt, '前方400米到达目的地。');
+    expect(farPrompt.contains('直行'), isFalse);
+
+    final nearPrompt = NavitimeGuideService.buildNextManeuverPrompt(
+      nextDestName: '目的地',
+      nextDestMeters: 150,
+      nextTurnDir: '直行',
+      laneText: '',
+      twoAheadMeters: null,
+      twoAheadDir: '',
+      traffic: 'smooth',
+      isPassedNewIntersection: false,
+      arrivalKind: 'destination',
+      isCloseApproach: true,
+    );
+    expect(nearPrompt, '即将到达目的地，请注意靠边。');
+    expect(nearPrompt.contains('直行'), isFalse);
+
+    // Empty turn direction should say 继续前行 rather than hallucinating 直行
+    final unknownTurn = NavitimeGuideService.buildNextManeuverPrompt(
+      nextDestName: '白子',
+      nextDestMeters: 300,
+      nextTurnDir: '',
+      laneText: '',
+      twoAheadMeters: null,
+      twoAheadDir: '',
+      traffic: 'smooth',
+      isPassedNewIntersection: false,
+    );
+    expect(unknownTurn, '前方300米在白子继续前行。');
+  });
 }
