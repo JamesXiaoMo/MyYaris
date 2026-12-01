@@ -419,7 +419,8 @@ class CarVoiceAssistantService extends ChangeNotifier {
     notifyListeners();
 
     await _pauseWakeWord();
-    await BuiltInPlayerService().duckForVoiceInput();
+    // Do NOT duck music yet! Fetch cloud TTS URL first; playVoiceReply() will preload
+    // the audio and duck music only once the clip is actually buffered and ready to speak.
     var playedCloud = false;
     final baseUrl = _normalizeBaseUrl(storage.backendUrl);
     if (baseUrl.isNotEmpty && storage.carToken.trim().isNotEmpty) {
@@ -453,6 +454,7 @@ class CarVoiceAssistantService extends ChangeNotifier {
     }
 
     if (!playedCloud) {
+      await BuiltInPlayerService().duckForVoiceInput();
       try {
         await _voiceChannel
             .invokeMethod<bool>('speakOfflineTts', {

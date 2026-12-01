@@ -58,25 +58,58 @@ class BuiltInPlayerService {
   // Safe initial low volume to prevent blasting car speakers
   double _currentVolume = 0.25;
   double get currentVolume => _currentVolume;
-  double _aiVoiceVolume = 0.95;
+  double _aiVoiceVolume = 1.0;
   double get aiVoiceVolume => _aiVoiceVolume;
-  final ValueNotifier<double> aiVoiceVolumeNotifier = ValueNotifier<double>(0.95);
+  final ValueNotifier<double> aiVoiceVolumeNotifier = ValueNotifier<double>(1.0);
   bool _voiceDuckActive = false;
   bool _osFocusDucked = false;
+  Timer? _voiceDuckWatchdog;
+  Timer? _osFocusDuckWatchdog;
   Future<void> _voiceReplyTail = Future.value();
 
   Future<void> _applyMusicVolume() async {
     final double target;
     if (_voiceDuckActive) {
-      target = (_currentVolume * 0.20).clamp(0.03, 0.25);
+      target = (_currentVolume * 0.30).clamp(0.06, 0.30);
     } else if (_osFocusDucked) {
-      target = (_currentVolume * 0.50).clamp(0.05, 1.0);
+      target = (_currentVolume * 0.55).clamp(0.08, 1.0);
     } else {
       target = _currentVolume;
     }
     try {
       await _player.setVolume(target);
     } catch (_) {}
+  }
+
+  void _setVoiceDuck(bool active) {
+    _voiceDuckWatchdog?.cancel();
+    _voiceDuckActive = active;
+    if (active) {
+      // Safety watchdog: never allow music to stay ducked permanently if a clip/STT stalls
+      _voiceDuckWatchdog = Timer(const Duration(seconds: 25), () {
+        if (_voiceDuckActive) {
+          debugPrint('[BuiltInPlayer] Voice duck watchdog expired -> restoring music volume');
+          _voiceDuckActive = false;
+          unawaited(_applyMusicVolume());
+        }
+      });
+    }
+  }
+
+  void _setOsFocusDuck(bool active) {
+    _osFocusDuckWatchdog?.cancel();
+    _osFocusDucked = active;
+    if (active) {
+      // On OttoAibox P3 Pro / CarPlay, Navitime/OS sometimes omits the matching unduck event.
+      // Auto-recover after 10s so music never stays permanently quiet.
+      _osFocusDuckWatchdog = Timer(const Duration(seconds: 10), () {
+        if (_osFocusDucked) {
+          debugPrint('[BuiltInPlayer] OS focus duck watchdog expired -> restoring music volume');
+          _osFocusDucked = false;
+          unawaited(_applyMusicVolume());
+        }
+      });
+    }
   }
 
   /// Ensures Android AudioFocus / CarPlay media audio bridge is active and volume is applied
@@ -203,7 +236,7 @@ class BuiltInPlayerService {
           switch (event.type) {
             case AudioInterruptionType.duck:
               debugPrint('[BuiltInPlayer] Audio focus ducking');
-              _osFocusDucked = true;
+              _setOsFocusDuck(true);
               unawaited(_applyMusicVolume());
               break;
             case AudioInterruptionType.pause:
@@ -216,7 +249,7 @@ class BuiltInPlayerService {
           switch (event.type) {
             case AudioInterruptionType.duck:
               debugPrint('[BuiltInPlayer] Audio focus unduck');
-              _osFocusDucked = false;
+              _setOsFocusDuck(false);
               unawaited(_applyMusicVolume());
               break;
             case AudioInterruptionType.pause:
@@ -555,15 +588,15 @@ class BuiltInPlayerService {
     }
   }
 
-  /// Ducks music volume sharply while the driver is speaking to the AI assistant.
+  /// Ducks music volume while the driver is speaking to the AI assistant.
   Future<void> duckForVoiceInput() async {
-    _voiceDuckActive = true;
+    _setVoiceDuck(true);
     await _applyMusicVolume();
   }
 
   /// Restores music volume back to the user's configured level.
   Future<void> restoreMusicVolume() async {
-    _voiceDuckActive = false;
+    _setVoiceDuck(false);
     await _applyMusicVolume();
   }
 
@@ -630,30 +663,43 @@ class BuiltInPlayerService {
         androidApplyAudioAttributes: false,
       );
 
-      _voiceDuckActive = true;
-      await _applyMusicVolume();
-
-      // Always reset prior completed state before setting the new clip
+      // Reset prior clip and PRELOAD the new TTS clip BEFORE ducking music so
+      // network/decode failures NEVER cause silent ducking with no voice playback.
       try {
         await _sfxPlayer!.stop();
       } catch (_) {}
 
-      await _sfxPlayer!.setVolume(_aiVoiceVolume);
       final duration = await _sfxPlayer!
           .setAudioSource(AudioSource.uri(Uri.parse(resolved)), preload: true)
           .timeout(const Duration(seconds: 6));
 
+      if (duration != null && duration.inMilliseconds < 150) {
+        debugPrint('[BuiltInPlayer] Voice reply too short (${duration.inMilliseconds}ms), skipping');
+        return false;
+      }
+
+      // Only duck music once the voice audio is buffered and verified ready to play
+      _setVoiceDuck(true);
+      await _applyMusicVolume();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      try {
+        await _sfxPlayer!.seek(Duration.zero);
+      } catch (_) {}
+      await _sfxPlayer!.setVolume(_aiVoiceVolume);
+
       final waitSec = duration != null && duration.inSeconds > 0
-          ? (duration.inSeconds + 5).clamp(6, 25)
+          ? (duration.inSeconds + 6).clamp(6, 28)
           : 15;
       var timedOut = false;
+      // Skip any stale `completed` state emitted before ExoPlayer transitions into `ready`/`buffering`
       final done = _sfxPlayer!.playerStateStream
+          .skipWhile((s) => s.processingState == ProcessingState.completed)
           .firstWhere((s) => s.processingState == ProcessingState.completed)
           .timeout(Duration(seconds: waitSec), onTimeout: () {
             timedOut = true;
             return _sfxPlayer!.playerState;
           });
-      await _sfxPlayer!.setVolume(_aiVoiceVolume);
       unawaited(_sfxPlayer!.play().catchError((Object _) {}));
       await done;
       if (timedOut) {
