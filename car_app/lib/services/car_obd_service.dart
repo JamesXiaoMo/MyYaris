@@ -546,10 +546,13 @@ class CarObdService {
   }
 
   // --- 4. 周期调度与分级轮询引擎 ---
+  int _consecutivePollMisses = 0;
+
   void _startPolling() {
     _pollingTimer?.cancel();
     if (!isConnected || _pollingSuspended || _testWriter != null) return;
     _pollCycleCount = 0;
+    _consecutivePollMisses = 0;
     // 基础安全轮询周期 2.5 秒
     _pollingTimer = Timer.periodic(const Duration(milliseconds: 2500), (timer) {
       _pollCycle();
@@ -571,12 +574,15 @@ class CarObdService {
   Future<void> _pollCycleOwned() async {
     _isPollingBusy = true;
     _pollCycleCount++;
+    final beforeUpdated = telemetryNotifier.value.lastUpdated;
+    var receivedLiveData = false;
 
     try {
       // 基础安全轮询: 仅读取适配器 12V 蓄电池引脚电压 (引脚16独立 ADC 测量，不向车辆发送任何 CAN 诊断报文)
       final atrv = await sendRawCommand('ATRV');
       final battV = _parseAtRv(atrv);
       if (battV != null) {
+        receivedLiveData = true;
         _updateTelemetry(
           (t) => t.copyWith(aux12vVoltage: battV, lastUpdated: DateTime.now()),
         );
@@ -598,6 +604,7 @@ class CarObdService {
           canBusReadyNotifier.value = true;
           enableStandardPolling = true;
           enableStandardPollingNotifier.value = true;
+          receivedLiveData = true;
           log('🎉 车辆通电就绪，已自动恢复标准 Mode 01 轮询');
         }
       }
@@ -605,7 +612,8 @@ class CarObdService {
       // 仅当车辆 CAN 总线已明确就绪 (PID 0100 有效响应) 且启用标准轮询时，读取标准只读 Mode 01 PID
       // 以及基于 OBDb/Toyota-Yaris 验证过的 TNGA 混动/电池/空调/发动机只读信号
       if (canBusReady && enableStandardPolling) {
-        await _queryStandardEngineTier1();
+        final tier1Ok = await _queryStandardEngineTier1();
+        if (tier1Ok) receivedLiveData = true;
         if (_pollCycleCount >= 2 && _pollCycleCount % 6 == 2) {
           await _queryStandardEngineSlowTier();
         }
@@ -624,6 +632,35 @@ class CarObdService {
         }
         if (_pollCycleCount % 25 == 0) {
           await _queryLowFrequencyTier4();
+        }
+      }
+
+      // 僵死看门狗：防止 BLE 适配器卡死或 ATCRA 过滤器残留导致仪表盘长期不刷新
+      final updatedNow = telemetryNotifier.value.lastUpdated;
+      final progressed = receivedLiveData ||
+          (updatedNow != null && (beforeUpdated == null || updatedNow.isAfter(beforeUpdated)));
+      if (progressed) {
+        _consecutivePollMisses = 0;
+      } else {
+        _consecutivePollMisses++;
+        if (_consecutivePollMisses == 3) {
+          log('⚠️ OBD 连续 3 周期无有效数据，尝试恢复 CAN 过滤与广播报头');
+          try {
+            await sendRawCommand('ATCRA', timeout: const Duration(milliseconds: 800));
+            await sendRawCommand('ATSH7DF', timeout: const Duration(milliseconds: 800));
+            await sendRawCommand('ATE0', timeout: const Duration(milliseconds: 800));
+          } catch (_) {}
+        } else if (_consecutivePollMisses >= 6) {
+          log('⚠️ OBD 连续 6 周期无响应，自动断开并重连 BLE 适配器');
+          _consecutivePollMisses = 0;
+          unawaited(
+            disconnect(userInitiated: false).then((_) {
+              return Future<void>.delayed(
+                const Duration(seconds: 2),
+                () => tryAutoConnectSavedDevice(),
+              );
+            }),
+          );
         }
       }
     } catch (e) {
@@ -844,13 +881,17 @@ class CarObdService {
   }
 
   // Tier 1: 标准 OBD 高频只读 PID (车速 010D, 转速 010C, 水温 0105; 第2周期起附加标准 MAF 0110 计算实时油耗)
-  Future<void> _queryStandardEngineTier1() async {
+  Future<bool> _queryStandardEngineTier1() async {
     final speed = _parseStandardSpeed(await sendRawCommand('010D'));
     final rpm = _parseStandardRpm(await sendRawCommand('010C'));
     final coolant = _parseStandardTemp(await sendRawCommand('0105'));
     final double? maf = _pollCycleCount >= 2
         ? _parseStandardMaf(await sendRawCommand('0110'))
         : null;
+
+    if (speed == null && rpm == null && coolant == null && maf == null) {
+      return false;
+    }
 
     final now = DateTime.now();
     if (speed != null) {
@@ -886,6 +927,7 @@ class CarObdService {
         lastUpdated: now,
       ),
     );
+    return true;
   }
 
   // Tier 1B: 标准 OBD 扩展只读 PID (~15s: 节气门 0111, 负荷 0104, 油量 012F/7C0-2129, 环境温度 0146, 进气温度 010F, 运行时间 011F, 大气压 0133, 总里程 01A6)
@@ -1169,8 +1211,9 @@ class CarObdService {
         }
       }
 
-      // 2b. 动力电池单体监测 ECU: 747 -> 74F (多帧电芯电压)
-      if (_shouldQueryPid('747:22182E')) {
+      // 2b. 动力电池单体监测 ECU: 747 -> 74F (192 字节大报文，每 ~3 分钟查一次避免压垮 BLE 串口缓存)
+      if ((_verifiedTngaCycleCount == 1 || _verifiedTngaCycleCount % 12 == 0) &&
+          _shouldQueryPid('747:22182E')) {
         try {
           await sendRawCommand('ATSH747');
           await sendRawCommand('ATCRA74F');

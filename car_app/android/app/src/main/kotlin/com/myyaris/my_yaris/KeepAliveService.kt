@@ -154,7 +154,7 @@ class KeepAliveService : Service() {
     private var locationListener: LocationListener? = null
     private var samplerExecutor: ScheduledExecutorService? = null
     private var lastRecordedWallMs: Long = 0L
-    private var lastRecordedFixTimeMs: Long = 0L
+    private var lastRecordedElapsedNanos: Long = 0L
     private var lastRecordedLocation: Location? = null
 
     override fun onCreate() {
@@ -292,10 +292,24 @@ class KeepAliveService : Service() {
     private fun persistLocationIfEligible(loc: Location) {
         if (loc.latitude == 0.0 && loc.longitude == 0.0) return
         val nowMs = System.currentTimeMillis()
-        // Reject stale GPS fixes (e.g. inside tunnel/garage) so we never forge repeated high-speed points
-        val fixTimeMs = if (loc.time > 0L) loc.time else nowMs
-        if (fixTimeMs <= lastRecordedFixTimeMs) return
-        if ((nowMs - fixTimeMs) > 15_000L) return
+        val nowElapsedNanos = android.os.SystemClock.elapsedRealtimeNanos()
+        val fixElapsedNanos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+            loc.elapsedRealtimeNanos
+        } else {
+            0L
+        }
+        // Use monotonic elapsedRealtimeNanos (immune to NTP / GPS wall-clock drift) to detect
+        // duplicate or genuinely stale (>30s) fixes so trips are never silently dropped on boot/NTP sync.
+        if (fixElapsedNanos > 0L) {
+            if (fixElapsedNanos <= lastRecordedElapsedNanos) return
+            val ageMs = (nowElapsedNanos - fixElapsedNanos) / 1_000_000L
+            if (ageMs > 30_000L) return
+        }
+        val fixTimeMs = if (loc.time > 0L && kotlin.math.abs(nowMs - loc.time) <= 300_000L) {
+            loc.time
+        } else {
+            nowMs
+        }
 
         val prevLoc = lastRecordedLocation
         val elapsedMs = nowMs - lastRecordedWallMs
@@ -308,7 +322,7 @@ class KeepAliveService : Service() {
         if (elapsedMs < 1_800L) return
 
         lastRecordedWallMs = nowMs
-        lastRecordedFixTimeMs = fixTimeMs
+        if (fixElapsedNanos > 0L) lastRecordedElapsedNanos = fixElapsedNanos
         lastRecordedLocation = loc
 
         val obj = JSONObject().apply {

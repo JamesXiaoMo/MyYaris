@@ -318,6 +318,11 @@ class TripTrackerService {
   Future<void> _uploadObdSnapshotIfReady() async {
     final telemetry = CarObdService().currentTelemetry;
     if (telemetry.status != ObdConnectionStatus.ready) return;
+    final lastUp = telemetry.lastUpdated;
+    if (lastUp == null ||
+        DateTime.now().difference(lastUp) > const Duration(seconds: 30)) {
+      return;
+    }
     try {
       await _getClient().uploadVehicleTelemetry(
         baseUrl: _baseUrl,
