@@ -304,7 +304,7 @@ class _ObdDashboardPageState extends State<ObdDashboardPage> {
                       ),
                       icon: const Icon(Icons.link_off, size: 16),
                       label: const Text('断开', style: TextStyle(fontSize: 12)),
-                      onPressed: () => _obd.disconnect(),
+                      onPressed: () => _obd.disconnect(userInitiated: true),
                     ),
                   if (isConnected) ...[
                     const SizedBox(width: 6),

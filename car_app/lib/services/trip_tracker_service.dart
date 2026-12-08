@@ -318,10 +318,18 @@ class TripTrackerService {
   Future<void> _uploadObdSnapshotIfReady() async {
     final telemetry = CarObdService().currentTelemetry;
     if (telemetry.status != ObdConnectionStatus.ready) return;
-    final lastUp = telemetry.lastUpdated;
-    if (lastUp == null ||
-        DateTime.now().difference(lastUp) > const Duration(seconds: 30)) {
-      return;
+    // telemetry.lastUpdated is bumped every cycle by the adapter's own ATRV reading, so it
+    // cannot tell whether speed/RPM are fresh. While the CAN bus is up, require recent
+    // ECU data; when the car is off (bus not ready) only adapter-level fields are live.
+    final obd = CarObdService();
+    final now = DateTime.now();
+    const maxAge = Duration(seconds: 30);
+    if (obd.canBusReady) {
+      final vehicleAt = obd.lastVehicleDataAt;
+      if (vehicleAt == null || now.difference(vehicleAt) > maxAge) return;
+    } else {
+      final lastUp = telemetry.lastUpdated;
+      if (lastUp == null || now.difference(lastUp) > maxAge) return;
     }
     try {
       await _getClient().uploadVehicleTelemetry(

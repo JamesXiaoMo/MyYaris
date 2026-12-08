@@ -80,12 +80,13 @@ class BuiltInPlayerService {
     } catch (_) {}
   }
 
-  void _setVoiceDuck(bool active) {
+  void _setVoiceDuck(bool active, {Duration hold = const Duration(seconds: 25)}) {
     _voiceDuckWatchdog?.cancel();
     _voiceDuckActive = active;
     if (active) {
-      // Safety watchdog: never allow music to stay ducked permanently if a clip/STT stalls
-      _voiceDuckWatchdog = Timer(const Duration(seconds: 25), () {
+      // Safety watchdog: never allow music to stay ducked permanently if a clip/STT stalls.
+      // Voice replies pass their own clip length so long answers are not unducked mid-sentence.
+      _voiceDuckWatchdog = Timer(hold, () {
         if (_voiceDuckActive) {
           debugPrint('[BuiltInPlayer] Voice duck watchdog expired -> restoring music volume');
           _voiceDuckActive = false;
@@ -663,7 +664,10 @@ class BuiltInPlayerService {
       }
 
       // Only duck music once the voice audio is buffered and verified ready to play
-      _setVoiceDuck(true);
+      final clipSec = duration != null && duration.inSeconds > 0
+          ? duration.inSeconds
+          : 24;
+      _setVoiceDuck(true, hold: Duration(seconds: (clipSec + 10).clamp(25, 190)));
       await _applyMusicVolume();
       await Future<void>.delayed(const Duration(milliseconds: 100));
 
@@ -672,9 +676,11 @@ class BuiltInPlayerService {
       } catch (_) {}
       await _sfxPlayer!.setVolume(_aiVoiceVolume);
 
+      // Long AI answers can exceed 22s; a hard 28s cap stopped them mid-sentence and returned
+      // false, which made the caller replay the whole answer through offline TTS.
       final waitSec = duration != null && duration.inSeconds > 0
-          ? (duration.inSeconds + 6).clamp(6, 28)
-          : 15;
+          ? (duration.inSeconds + 6).clamp(6, 180)
+          : 30;
       var timedOut = false;
       // Skip any stale `completed` state emitted before ExoPlayer transitions into `ready`/`buffering`
       final done = _sfxPlayer!.playerStateStream

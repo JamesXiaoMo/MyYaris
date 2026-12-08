@@ -419,4 +419,20 @@ void main() {
       expect(r.trace.last['restoration_acknowledged'], isTrue);
     },
   );
+  test(
+    'stall watchdog ignores adapter-only ATRV replies while CAN bus is ready',
+    () async {
+      final elm = FakeElm();
+      await elm.prime();
+      elm.service.canBusReady = true;
+      elm.service.setStandardPolling(true);
+      // ATRV answers 12.5V, every ECU PID answers NO DATA (stuck bus / stale filter).
+      await elm.service.pollCycleForTesting();
+      await elm.service.pollCycleForTesting();
+      final beforeThird = elm.commands.length;
+      await elm.service.pollCycleForTesting();
+      expect(elm.commands.sublist(beforeThird), contains('ATCRA'));
+      expect(elm.service.lastVehicleDataAt, isNull);
+    },
+  );
 }

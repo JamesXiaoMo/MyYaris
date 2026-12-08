@@ -255,7 +255,7 @@ class _CarObdTabState extends State<CarObdTab> {
                       ),
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                     ),
-                    onPressed: () => _obd.disconnect(),
+                    onPressed: () => _obd.disconnect(userInitiated: true),
                     icon: const Icon(Icons.link_off_rounded, size: 16),
                     label: const Text(
                       '断开连接',

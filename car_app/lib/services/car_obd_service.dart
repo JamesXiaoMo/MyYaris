@@ -152,8 +152,12 @@ class CarObdService {
   }
 
   /// Attempts to reconnect to the last successfully paired OBD BLE adapter without blocking UI.
-  Future<bool> tryAutoConnectSavedDevice() async {
-    if (!autoConnectEnabledNotifier.value || _manualDisconnect || _autoReconnectInFlight) {
+  /// [force] bypasses the user's auto-connect toggle (used by the stall watchdog to restore
+  /// a link it tore down itself); an explicit user disconnect is still respected.
+  Future<bool> tryAutoConnectSavedDevice({bool force = false}) async {
+    if ((!force && !autoConnectEnabledNotifier.value) ||
+        _manualDisconnect ||
+        _autoReconnectInFlight) {
       return false;
     }
     final curStatus = telemetryNotifier.value.status;
@@ -547,6 +551,10 @@ class CarObdService {
 
   // --- 4. 周期调度与分级轮询引擎 ---
   int _consecutivePollMisses = 0;
+  DateTime? _lastVehicleDataAt;
+
+  /// Last time the vehicle ECUs (not just the adapter's own ATRV ADC) returned live data.
+  DateTime? get lastVehicleDataAt => _lastVehicleDataAt;
 
   void _startPolling() {
     _pollingTimer?.cancel();
@@ -574,15 +582,17 @@ class CarObdService {
   Future<void> _pollCycleOwned() async {
     _isPollingBusy = true;
     _pollCycleCount++;
-    final beforeUpdated = telemetryNotifier.value.lastUpdated;
-    var receivedLiveData = false;
+    // Only vehicle ECU responses count as progress while the CAN bus is ready: ATRV is
+    // answered by the adapter itself and keeps succeeding when the bus/filter is stuck.
+    var receivedVehicleData = false;
+    var adapterAlive = false;
 
     try {
       // 基础安全轮询: 仅读取适配器 12V 蓄电池引脚电压 (引脚16独立 ADC 测量，不向车辆发送任何 CAN 诊断报文)
       final atrv = await sendRawCommand('ATRV');
       final battV = _parseAtRv(atrv);
       if (battV != null) {
-        receivedLiveData = true;
+        adapterAlive = true;
         _updateTelemetry(
           (t) => t.copyWith(aux12vVoltage: battV, lastUpdated: DateTime.now()),
         );
@@ -604,7 +614,7 @@ class CarObdService {
           canBusReadyNotifier.value = true;
           enableStandardPolling = true;
           enableStandardPollingNotifier.value = true;
-          receivedLiveData = true;
+          receivedVehicleData = true;
           log('🎉 车辆通电就绪，已自动恢复标准 Mode 01 轮询');
         }
       }
@@ -613,7 +623,7 @@ class CarObdService {
       // 以及基于 OBDb/Toyota-Yaris 验证过的 TNGA 混动/电池/空调/发动机只读信号
       if (canBusReady && enableStandardPolling) {
         final tier1Ok = await _queryStandardEngineTier1();
-        if (tier1Ok) receivedLiveData = true;
+        if (tier1Ok) receivedVehicleData = true;
         if (_pollCycleCount >= 2 && _pollCycleCount % 6 == 2) {
           await _queryStandardEngineSlowTier();
         }
@@ -636,9 +646,9 @@ class CarObdService {
       }
 
       // 僵死看门狗：防止 BLE 适配器卡死或 ATCRA 过滤器残留导致仪表盘长期不刷新
-      final updatedNow = telemetryNotifier.value.lastUpdated;
-      final progressed = receivedLiveData ||
-          (updatedNow != null && (beforeUpdated == null || updatedNow.isAfter(beforeUpdated)));
+      if (receivedVehicleData) _lastVehicleDataAt = DateTime.now();
+      final busExpected = canBusReady && enableStandardPolling;
+      final progressed = busExpected ? receivedVehicleData : adapterAlive;
       if (progressed) {
         _consecutivePollMisses = 0;
       } else {
@@ -657,7 +667,7 @@ class CarObdService {
             disconnect(userInitiated: false).then((_) {
               return Future<void>.delayed(
                 const Duration(seconds: 2),
-                () => tryAutoConnectSavedDevice(),
+                () => tryAutoConnectSavedDevice(force: true),
               );
             }),
           );
@@ -2608,6 +2618,8 @@ class CarObdService {
   // --- 7. 连接断开与清理 ---
   void _handleDisconnection() {
     _pollingTimer?.cancel();
+    _lastVehicleDataAt = null;
+    _consecutivePollMisses = 0;
     _transportEvent('disconnect');
     _serialSynchronized = false;
     final drained = _drained;

@@ -706,7 +706,8 @@ class MusicCacheService {
           return;
         }
 
-        if (i % 5 == 0 && !(await isOnWifi())) {
+        // Check before every track: a 5-track interval kept downloading on cellular after Wi-Fi dropped.
+        if (!(await isOnWifi())) {
           batchProgressNotifier.value = BatchCacheProgress(
             state: BatchCacheState.paused,
             total: total,
