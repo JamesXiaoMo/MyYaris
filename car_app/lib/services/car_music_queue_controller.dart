@@ -165,7 +165,9 @@ class CarMusicQueueController {
       _currentIndex = (_currentIndex - 1).clamp(0, _tracks.length - 1);
     }
     _total = _tracks.length;
-    queueVersionNotifier.value = _queueVersion + 1;
+    _queueVersion++;
+    queueVersionNotifier.value = _queueVersion;
+    unawaited(persistActiveQueueToDisk());
     currentTrackNotifier.value = currentTrack;
     return true;
   }
@@ -280,7 +282,7 @@ class CarMusicQueueController {
   NeteaseQueueTrackItem? getNextCachedTrack() {
     if (_tracks.isEmpty) return null;
     final cache = MusicCacheService();
-    for (var step = 1; step <= _tracks.length; step++) {
+    for (var step = 1; step < _tracks.length; step++) {
       final idx = (_currentIndex + step) % _tracks.length;
       if (cache.getCachedFile(_tracks[idx].songId) != null) {
         _currentIndex = idx;
@@ -296,7 +298,7 @@ class CarMusicQueueController {
   NeteaseQueueTrackItem? getPreviousCachedTrack() {
     if (_tracks.isEmpty) return null;
     final cache = MusicCacheService();
-    for (var step = 1; step <= _tracks.length; step++) {
+    for (var step = 1; step < _tracks.length; step++) {
       final idx = (_currentIndex - step + _tracks.length) % _tracks.length;
       if (cache.getCachedFile(_tracks[idx].songId) != null) {
         _currentIndex = idx;

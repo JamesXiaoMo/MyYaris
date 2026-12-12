@@ -18,6 +18,41 @@ import kotlin.math.atan2
  */
 object TurnArrowClassifier {
 
+    fun labelForDescription(description: String): String = when {
+        description.contains("Uターン", ignoreCase = true) || description.contains("掉头") -> "掉头"
+        description.contains("斜め左") || description.contains("左斜め") -> "向左前方行驶"
+        description.contains("斜め右") || description.contains("右斜め") -> "向右前方行驶"
+        description.contains("左折") || description.contains("左转") -> "左转"
+        description.contains("右折") || description.contains("右转") -> "右转"
+        description.contains("直進") || description.contains("直行") -> "直行"
+        else -> ""
+    }
+
+    fun distanceMeters(text: String): Int? {
+        val match = Regex("""([0-9]+(?:[.,][0-9]+)?)\s*(km|m)\b""", RegexOption.IGNORE_CASE)
+            .find(text) ?: return null
+        val value = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+        return (value * if (match.groupValues[2].equals("km", true)) 1000 else 1).toInt()
+    }
+
+    fun distanceReset(previous: Int?, current: Int?): Boolean =
+        previous != null && current != null && current > previous + maxOf(30, previous / 5)
+
+    fun classifyPixels(pixels: IntArray, w: Int, h: Int): String {
+        if (w < 8 || h < 8 || pixels.size < w * h) return ""
+        val corners = listOf(pixels[0], pixels[w - 1], pixels[(h - 1) * w], pixels[w * h - 1])
+        fun distance(a: Int, b: Int): Int = maxOf(
+            abs((a shr 16 and 255) - (b shr 16 and 255)),
+            abs((a shr 8 and 255) - (b shr 8 and 255)),
+            abs((a and 255) - (b and 255)),
+        )
+        val background = corners.minByOrNull { a -> corners.sumOf { b -> distance(a, b) } } ?: return ""
+        val labels = listOf(65, 100, 135).map { threshold ->
+            classify(BooleanArray(w * h) { distance(pixels[it], background) >= threshold }, w, h)
+        }
+        return labels.groupingBy { it }.eachCount().entries.firstOrNull { it.value >= 2 }?.key.orEmpty()
+    }
+
     /** Heading angle in degrees: 0 = up, -90 = left, +90 = right, +-180 = down. Null if unusable. */
     fun headingDegrees(mask: BooleanArray, w: Int, h: Int): Double? {
         if (w < 8 || h < 8 || mask.size < w * h) return null
@@ -32,7 +67,7 @@ object TurnArrowClassifier {
                 count++
             }
         }
-        if (count < 14) return null
+        if (count < 14 || count > w * h * 0.70) return null
         val bh = maxY - minY + 1
         val baseCutoffY = maxY - maxOf(bh * 0.10, 1.0)
 
@@ -107,6 +142,16 @@ object TurnArrowClassifier {
 
     fun classify(mask: BooleanArray, w: Int, h: Int): String {
         val theta = headingDegrees(mask, w, h) ?: return ""
-        return labelForHeading(theta)
+        val label = labelForHeading(theta)
+        if (label != "直行") return label
+        // An upward vector alone also describes a rectangle, a border, and a clipped stem.
+        val rowWidths = (0 until h).map { y -> (0 until w).count { x -> mask[y * w + x] } }
+            .dropWhile { it == 0 }.dropLastWhile { it == 0 }
+        if (rowWidths.size < 7) return ""
+        val cap = maxOf(1, rowWidths.size / 6)
+        val headWidth = rowWidths.take(rowWidths.size / 2).maxOrNull() ?: return ""
+        val stemWidth = rowWidths.takeLast(cap).average()
+        val tipWidth = rowWidths.take(cap).average()
+        return if (headWidth >= stemWidth * 1.35 && tipWidth < headWidth * 0.82) label else ""
     }
 }

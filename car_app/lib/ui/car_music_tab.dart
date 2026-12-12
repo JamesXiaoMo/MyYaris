@@ -55,7 +55,8 @@ class _CarMusicTabState extends State<CarMusicTab> {
     String? errorMsg;
     bool loading = true;
 
-    Future<void> loadSession(void Function(void Function()) setDialogState, {bool forceNew = false}) async {
+    Future<void> loadSession(BuildContext dialogContext, void Function(void Function()) setDialogState, {bool forceNew = false}) async {
+      if (!dialogContext.mounted) return;
       setDialogState(() {
         loading = true;
         errorMsg = null;
@@ -68,13 +69,13 @@ class _CarMusicTabState extends State<CarMusicTab> {
           deviceId: storage.deviceId,
           forceNew: forceNew,
         );
-        if (!mounted) return;
+        if (!dialogContext.mounted) return;
         setDialogState(() {
           qrUrl = data['url']?.toString();
           loading = false;
         });
       } catch (e) {
-        if (!mounted) return;
+        if (!dialogContext.mounted) return;
         setDialogState(() {
           errorMsg = '生成点歌二维码失败，请检查网络连接';
           loading = false;
@@ -91,7 +92,9 @@ class _CarMusicTabState extends State<CarMusicTab> {
         builder: (context, setDialogState) {
           if (!started) {
             started = true;
-            Future.microtask(() => loadSession(setDialogState));
+            Future.microtask(() {
+              if (context.mounted) loadSession(context, setDialogState);
+            });
           }
           return AlertDialog(
             backgroundColor: YarisCarTheme.paper,
@@ -167,7 +170,7 @@ class _CarMusicTabState extends State<CarMusicTab> {
                 child: const Text('关闭点歌', style: TextStyle(color: YarisCarTheme.red)),
               ),
               TextButton(
-                onPressed: loading ? null : () => loadSession(setDialogState, forceNew: true),
+                onPressed: loading ? null : () => loadSession(context, setDialogState, forceNew: true),
                 child: const Text('刷新二维码'),
               ),
               FilledButton(

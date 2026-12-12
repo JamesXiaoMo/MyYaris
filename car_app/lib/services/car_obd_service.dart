@@ -555,6 +555,9 @@ class CarObdService {
 
   /// Last time the vehicle ECUs (not just the adapter's own ATRV ADC) returned live data.
   DateTime? get lastVehicleDataAt => _lastVehicleDataAt;
+  DateTime? _lastFuelLevelSampleAt;
+  DateTime? get lastFuelLevelSampleAt => _lastFuelLevelSampleAt;
+  DateTime? get lastVehicleSpeedAt => _lastSpeedSampleAt;
 
   void _startPolling() {
     _pollingTimer?.cancel();
@@ -947,12 +950,13 @@ class CarObdService {
 
     // 仅在 0 km/h 静止状态下采集油量（避免行驶中加减速/转弯/坡道导致的浮子晃动污染油量）
     final currentSpeed = telemetryNotifier.value.speedKmh;
-    final isStationary = currentSpeed != null && currentSpeed <= 0.5;
+    final speedSampleAt = _lastSpeedSampleAt;
+    final isStationary = currentSpeed != null && currentSpeed <= 0.5 &&
+        speedSampleAt != null && DateTime.now().difference(speedSampleAt) < const Duration(seconds: 5);
     final settledStationary = isStationary &&
         (_stationarySince == null ||
             DateTime.now().difference(_stationarySince!).inMilliseconds >= 2000);
-    final shouldSampleFuel =
-        settledStationary || (_smoothedFuelLiters == null && currentSpeed == null);
+    final shouldSampleFuel = settledStationary;
 
     double? fuelPct;
     double? fuelLiters;
@@ -992,6 +996,7 @@ class CarObdService {
           fuelLiters,
           speedKmh: telemetryNotifier.value.speedKmh,
         );
+        if (fuelLiters != null) _lastFuelLevelSampleAt = DateTime.now();
         fuelPct = fuelLiters != null
             ? (fuelLiters / 36.0 * 100.0).clamp(0.0, 100.0)
             : null;
@@ -2619,6 +2624,8 @@ class CarObdService {
   void _handleDisconnection() {
     _pollingTimer?.cancel();
     _lastVehicleDataAt = null;
+    _lastSpeedSampleAt = null;
+    _lastFuelLevelSampleAt = null;
     _consecutivePollMisses = 0;
     _transportEvent('disconnect');
     _serialSynchronized = false;
@@ -2671,7 +2678,10 @@ class CarObdService {
     String? deviceName,
     String? deviceId,
   }) {
-    telemetryNotifier.value = telemetryNotifier.value.copyWith(
+    final prior = status == ObdConnectionStatus.disconnected
+        ? const ObdTelemetry()
+        : telemetryNotifier.value;
+    telemetryNotifier.value = prior.copyWith(
       status: status,
       statusMessage: message,
       connectedDeviceName: deviceName,

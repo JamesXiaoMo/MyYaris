@@ -65,5 +65,25 @@ fun main() {
     }
     check(TurnArrowClassifier.classify(BooleanArray(64 * 64), 64, 64) == "")
     assertions++
+    val white = 0xF5F5F5
+    val dark = 0x24242A
+    val blue = 0x326BD3
+    for ((foreground, background) in listOf(white to blue, dark to white, blue to dark)) {
+        for ((angle, label) in listOf(-90.0 to "左转", 0.0 to "直行", 90.0 to "右转")) {
+            val mask = turn(angle, 0.22, 0.28, 0.12)
+            val pixels = IntArray(64 * 64) { if (mask[it]) foreground else background }
+            check(TurnArrowClassifier.classifyPixels(pixels, 64, 64) == label)
+            assertions++
+        }
+    }
+    val croppedStem = BooleanArray(64 * 64) { it % 64 in 29..35 }
+    expect(croppedStem, "")
+    expect(BooleanArray(64 * 64) { true }, "")
+    check(TurnArrowClassifier.labelForDescription("次の交差点を右折") == "右转")
+    check(TurnArrowClassifier.labelForDescription("直進") == "直行")
+    check(TurnArrowClassifier.labelForDescription("進行方向") == "")
+    check(TurnArrowClassifier.distanceReset(30, 180))
+    check(!TurnArrowClassifier.distanceReset(180, 170))
+    assertions += 5
     println("TurnArrowClassifier checks passed: $assertions assertions")
 }

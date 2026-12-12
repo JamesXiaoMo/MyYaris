@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+
 import 'built_in_player_service.dart';
 import 'car_music_queue_controller.dart';
 import 'car_music_sync_service.dart';
@@ -97,8 +99,22 @@ class PlaybackInfo {
 
 /// Home-page adapter for the same backend/controller/engine pipeline.
 class MusicService {
-  Future<bool> isNotificationAccessGranted() async => true;
-  Future<bool> openNotificationAccessSettings() async => false;
+  static const _channel = MethodChannel('com.myyaris.my_yaris/music');
+
+  Future<bool> isNotificationAccessGranted() =>
+      _notificationAccess('isNotificationAccessGranted');
+  Future<bool> openNotificationAccessSettings() =>
+      _notificationAccess('openNotificationAccessSettings');
+
+  Future<bool> _notificationAccess(String method) async {
+    try {
+      return await _channel.invokeMethod<bool>(method) ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   Future<PlaybackInfo> getPlaybackInfo() async {
     final service = BuiltInPlayerService();

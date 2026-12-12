@@ -58,6 +58,8 @@ class CarMusicSyncService {
   String _token = '';
 
   final ValueNotifier<MusicSyncMode> syncModeNotifier = ValueNotifier(MusicSyncMode.disconnected);
+  Map<String, String>? get fallbackDns => _backendClient?.fallbackDns;
+
   final ValueNotifier<bool> isHealthyNotifier = ValueNotifier(false);
   final ValueNotifier<String> lastCommandNotifier = ValueNotifier('就绪 (Ready)');
 
@@ -154,7 +156,7 @@ class CarMusicSyncService {
     isHealthyNotifier.value = false;
   }
 
-  /// Builds WebSocket URL: wss://.../api/v1/ws/music?token=...&client_type=car&device_id=...
+  /// Builds the WebSocket URL; credentials are carried in the request headers.
   Uri _buildWebSocketUri() {
     final baseUri = Uri.parse(_baseUrl);
     final wsScheme = baseUri.scheme == 'https' ? 'wss' : 'ws';
@@ -163,10 +165,6 @@ class CarMusicSyncService {
       'client_type': 'car',
       'device_id': _deviceId,
     };
-    if (_token.isNotEmpty) {
-      queryParams['token'] = _token;
-    }
-
     return Uri(
       scheme: wsScheme,
       host: baseUri.host,
@@ -397,7 +395,8 @@ class CarMusicSyncService {
       'next' || 'prev' || 'previous' => queueCtrl.tracks.isNotEmpty,
       'play_track' =>
         queueCtrl.tracks.isNotEmpty &&
-            (params['queue_id'] == null || params['queue_id'] == queueCtrl.queueId),
+            (params['queue_id'] == null || params['queue_id'] == queueCtrl.queueId) &&
+            (params['queue_version'] == null || params['queue_version'] == queueCtrl.queueVersion),
       'set_playback_mode' =>
         (params['mode'] == 'list_loop' || params['mode'] == 'shuffle') &&
             queueCtrl.queueSource == QueueSource.neteaseFavorite &&
@@ -406,8 +405,12 @@ class CarMusicSyncService {
     };
 
     if (canExecuteLocally) {
-      await handleCommand({'action': action, 'params': params});
-      lastCommandNotifier.value = '已本地执行 $action';
+      final localParams = Map<String, dynamic>.of(params);
+      if (action == 'play_track') {
+        localParams.remove('queue_id');
+        localParams.remove('queue_version');
+      }
+      await handleCommand({'action': action, 'params': localParams});
       return;
     }
 
@@ -665,6 +668,7 @@ class CarMusicSyncService {
               queueId: serverQueueId,
               queueVersion: serverQueueVersion,
               source: targetSource,
+              maxRetries: 1,
             );
             if (candidate == null) {
               throw BackendException(500, 'Failed to load prepared queue $serverQueueId: ${queueCtrl.errorDetail}');
@@ -703,19 +707,24 @@ class CarMusicSyncService {
             int targetIdx = -1;
             if (trackId != null && queueCtrl.tracks.any((t) => t.trackId == trackId)) {
               targetIdx = queueCtrl.tracks.indexWhere((t) => t.trackId == trackId);
-            } else if (queueIndex != null && queueIndex >= 0 && queueIndex < queueCtrl.tracks.length) {
+            } else if ((trackId == null || trackId.isEmpty) &&
+                queueIndex != null && queueIndex >= 0 && queueIndex < queueCtrl.tracks.length) {
               targetIdx = queueIndex;
             } else {
               throw BackendException(404, 'Track $trackId not found in active queue ${queueCtrl.queueId}');
             }
 
-            queueCtrl.selectTrackByIndex(targetIdx);
+            final track = queueCtrl.tracks[targetIdx];
+            if (!isHealthyNotifier.value && MusicCacheService().getCachedFile(track.songId) == null) {
+              throw BackendException(404, '离线时只能播放已缓存的歌曲');
+            }
             await _playerService.playQueueTrack(
-              queueCtrl.currentTrack!,
+              track,
               initialPosition: Duration(milliseconds: seekMs),
-              startPlaying: true,
+              startPlaying: params['autoplay'] != false,
               rethrowOnError: true,
             );
+            queueCtrl.selectTrackByIndex(targetIdx);
           }
           break;
 
@@ -783,6 +792,10 @@ class CarMusicSyncService {
               await _playerService.playQueueTrack(cached, startPlaying: true);
               break;
             }
+            if (MusicCacheService().getCachedFile(queueCtrl.currentTrack?.songId ?? 0) != null) {
+              await _playerService.stop();
+              break;
+            }
           }
           await _playerService.skipToNext();
           break;
@@ -793,6 +806,10 @@ class CarMusicSyncService {
             final cached = queueCtrl.getPreviousCachedTrack();
             if (cached != null) {
               await _playerService.playQueueTrack(cached, startPlaying: true);
+              break;
+            }
+            if (MusicCacheService().getCachedFile(queueCtrl.currentTrack?.songId ?? 0) != null) {
+              await _playerService.stop();
               break;
             }
           }

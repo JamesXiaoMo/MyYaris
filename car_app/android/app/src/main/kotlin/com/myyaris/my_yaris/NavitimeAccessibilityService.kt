@@ -108,8 +108,15 @@ class NavitimeAccessibilityService : AccessibilityService() {
 
     // Short-TTL visual cache so non-screenshot frames never erase lane/traffic/turn/speed-limit
     @Volatile private var lastVisualAtMs: Long = 0L
-    @Volatile private var cachedNextTurnDir: String = ""
-    @Volatile private var cachedTwoAheadDir: String = ""
+    @Volatile private var latestFrameAtMs = 0L
+    private var lastTurnName = ""
+    private var lastTurnMeters: Int? = null
+    private var lastTwoAheadMeters: Int? = null
+    private var turnEpoch = 0L
+    private var cachedTurnEpoch = -1L
+    private var cachedTurnAtMs = 0L
+    private var cachedNextTurnDir = ""
+    private var cachedTwoAheadDir = ""
     @Volatile private var cachedSpeedLimit: Int? = null
     private val cachedTrafficByInter = ConcurrentHashMap<String, String>()
     private val cachedLaneByInter = ConcurrentHashMap<String, Pair<Int, List<Int>>>()
@@ -189,6 +196,8 @@ class NavitimeAccessibilityService : AccessibilityService() {
         val nextTurnRect = firstBoundsById(root, "${ID_PREFIX}next_destination_direction_image")
         val twoAheadTurnRect = firstBoundsById(root, "${ID_PREFIX}two_ahead_direction_image")
         val speedLimitRect = firstBoundsById(root, "${ID_PREFIX}speed_limit_view")
+        val nextTurnText = firstTextById(root, "${ID_PREFIX}next_destination_direction_image")
+        val twoAheadTurnText = firstTextById(root, "${ID_PREFIX}two_ahead_direction_image")
 
         val items = mutableListOf<RawGuideItem>()
         val listNodes = root.findAccessibilityNodeInfosByViewId("${ID_PREFIX}express_guide_list_item")
@@ -219,12 +228,27 @@ class NavitimeAccessibilityService : AccessibilityService() {
 
         items.sortByDescending { it.itemBottom }
 
-        if (nextDestName.isEmpty() && items.isEmpty() && arrivalTime.isEmpty()) {
+        latestFrameAtMs = nowMs
+        val nextMeters = TurnArrowClassifier.distanceMeters(nextDestDist)
+        val twoAheadMeters = TurnArrowClassifier.distanceMeters(twoAheadDist)
+        if (nextDestName != lastTurnName ||
+            TurnArrowClassifier.distanceReset(lastTurnMeters, nextMeters) ||
+            TurnArrowClassifier.distanceReset(lastTwoAheadMeters, twoAheadMeters) ||
+            nextDestDist.isBlank()
+        ) {
+            turnEpoch++
+        }
+        lastTurnName = nextDestName
+        lastTurnMeters = nextMeters
+        lastTwoAheadMeters = twoAheadMeters
+        val frameTurnEpoch = turnEpoch
+
+        if (nextDestName.isEmpty() && nextDestDist.isEmpty() && items.isEmpty() && arrivalTime.isEmpty()) {
             return
         }
 
         val needsVisualSample = items.any { it.trafficBounds != null || it.laneBounds != null } ||
-            nextTurnRect != null || speedLimitRect != null
+            nextTurnRect != null || twoAheadTurnRect != null || speedLimitRect != null
         if (needsVisualSample &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             nowMs - lastScreenshotMs >= 2000L &&
@@ -253,19 +277,17 @@ class NavitimeAccessibilityService : AccessibilityService() {
                                     screenshot.hardwareBuffer.close()
                                 } catch (_: Exception) {
                                 }
-                                screenshotInFlight.set(false)
                             }
                             try {
-                                if (swBitmap != null && nowMs - lastJpegEncodeMs >= 4000L) {
-                                    lastJpegEncodeMs = nowMs
-                                    encodeLatestJpeg(swBitmap)
-                                }
                                 publishSnapshot(
                                     nextDestName = nextDestName,
                                     nextDestDist = nextDestDist,
                                     twoAheadDist = twoAheadDist,
                                     arrivalTime = arrivalTime,
                                     remainingDist = remainingDist,
+                                    nextTurnText = nextTurnText,
+                                    twoAheadTurnText = twoAheadTurnText,
+                                    frameTurnEpoch = frameTurnEpoch,
                                     nextTurnRect = nextTurnRect,
                                     twoAheadTurnRect = twoAheadTurnRect,
                                     speedLimitRect = speedLimitRect,
@@ -273,10 +295,15 @@ class NavitimeAccessibilityService : AccessibilityService() {
                                     bitmap = swBitmap,
                                     nowMs = nowMs,
                                 )
+                                if (swBitmap != null && nowMs - lastJpegEncodeMs >= 4000L) {
+                                    lastJpegEncodeMs = nowMs
+                                    encodeLatestJpeg(swBitmap)
+                                }
                             } catch (e: Throwable) {
                                 Log.w(TAG, "Visual processing error: ${e.message}")
                             } finally {
                                 swBitmap?.recycle()
+                                screenshotInFlight.set(false)
                             }
                         }
 
@@ -288,6 +315,9 @@ class NavitimeAccessibilityService : AccessibilityService() {
                                 twoAheadDist = twoAheadDist,
                                 arrivalTime = arrivalTime,
                                 remainingDist = remainingDist,
+                                nextTurnText = nextTurnText,
+                                twoAheadTurnText = twoAheadTurnText,
+                                frameTurnEpoch = frameTurnEpoch,
                                 nextTurnRect = nextTurnRect,
                                 twoAheadTurnRect = twoAheadTurnRect,
                                 speedLimitRect = speedLimitRect,
@@ -306,6 +336,9 @@ class NavitimeAccessibilityService : AccessibilityService() {
                     twoAheadDist = twoAheadDist,
                     arrivalTime = arrivalTime,
                     remainingDist = remainingDist,
+                    nextTurnText = nextTurnText,
+                    twoAheadTurnText = twoAheadTurnText,
+                    frameTurnEpoch = frameTurnEpoch,
                     nextTurnRect = nextTurnRect,
                     twoAheadTurnRect = twoAheadTurnRect,
                     speedLimitRect = speedLimitRect,
@@ -321,6 +354,9 @@ class NavitimeAccessibilityService : AccessibilityService() {
                 twoAheadDist = twoAheadDist,
                 arrivalTime = arrivalTime,
                 remainingDist = remainingDist,
+                nextTurnText = nextTurnText,
+                twoAheadTurnText = twoAheadTurnText,
+                frameTurnEpoch = frameTurnEpoch,
                 nextTurnRect = nextTurnRect,
                 twoAheadTurnRect = twoAheadTurnRect,
                 speedLimitRect = speedLimitRect,
@@ -351,12 +387,16 @@ class NavitimeAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Synchronized
     private fun publishSnapshot(
         nextDestName: String,
         nextDestDist: String,
         twoAheadDist: String,
         arrivalTime: String,
         remainingDist: String,
+        nextTurnText: String,
+        twoAheadTurnText: String,
+        frameTurnEpoch: Long,
         nextTurnRect: Rect?,
         twoAheadTurnRect: Rect?,
         speedLimitRect: Rect?,
@@ -364,22 +404,22 @@ class NavitimeAccessibilityService : AccessibilityService() {
         bitmap: Bitmap?,
         nowMs: Long,
     ) {
+        if (nowMs != latestFrameAtMs) return
         val visualCacheFresh = (nowMs - lastVisualAtMs) <= VISUAL_CACHE_TTL_MS
+        val turnCacheFresh = cachedTurnEpoch == frameTurnEpoch &&
+            nowMs - cachedTurnAtMs in 0..VISUAL_CACHE_TTL_MS
 
-        val nextTurnDir = if (bitmap != null && nextTurnRect != null) {
-            classifyTurnArrow(bitmap, nextTurnRect).also { cachedNextTurnDir = it }
-        } else if (visualCacheFresh) {
-            cachedNextTurnDir
-        } else {
-            ""
+        if (bitmap != null) {
+            cachedNextTurnDir = nextTurnRect?.let { classifyTurnArrow(bitmap, it) }.orEmpty()
+            cachedTwoAheadDir = twoAheadTurnRect?.let { classifyTurnArrow(bitmap, it) }.orEmpty()
+            cachedTurnEpoch = frameTurnEpoch
+            cachedTurnAtMs = nowMs
         }
-
-        val twoAheadDir = if (bitmap != null && twoAheadTurnRect != null) {
-            classifyTurnArrow(bitmap, twoAheadTurnRect).also { cachedTwoAheadDir = it }
-        } else if (visualCacheFresh) {
-            cachedTwoAheadDir
-        } else {
-            ""
+        val nextTurnDir = TurnArrowClassifier.labelForDescription(nextTurnText).ifEmpty {
+            if (nextTurnRect != null && (bitmap != null || turnCacheFresh)) cachedNextTurnDir else ""
+        }
+        val twoAheadDir = TurnArrowClassifier.labelForDescription(twoAheadTurnText).ifEmpty {
+            if (twoAheadTurnRect != null && (bitmap != null || turnCacheFresh)) cachedTwoAheadDir else ""
         }
 
         val speedLimit = if (bitmap != null) {
@@ -447,9 +487,11 @@ class NavitimeAccessibilityService : AccessibilityService() {
         if (speedLimit != null) {
             snapshot["speed_limit_kmh"] = speedLimit
         }
-        latestSnapshot = snapshot
         mainHandler.post {
-            onSnapshotUpdated?.invoke(snapshot)
+            if (nowMs == latestFrameAtMs) {
+                latestSnapshot = snapshot
+                onSnapshotUpdated?.invoke(snapshot)
+            }
         }
     }
 
@@ -471,11 +513,7 @@ class NavitimeAccessibilityService : AccessibilityService() {
         val w = r.width()
         val h = r.height()
         if (w < 8 || h < 8) return ""
-        val mask = BooleanArray(w * h) { i ->
-            val c = pixels[i]
-            Color.red(c) > 200 && Color.green(c) > 200 && Color.blue(c) > 200
-        }
-        return TurnArrowClassifier.classify(mask, w, h)
+        return TurnArrowClassifier.classifyPixels(pixels, w, h)
     }
 
     private fun classifySpeedLimit(bmp: Bitmap, rect: Rect): Int? {
@@ -679,7 +717,9 @@ class NavitimeAccessibilityService : AccessibilityService() {
         var text = ""
         for (n in nodes) {
             if (text.isEmpty()) {
-                val t = n.text?.toString()?.trim() ?: ""
+                val t = n.text?.toString()?.trim().orEmpty().ifEmpty {
+                    n.contentDescription?.toString()?.trim().orEmpty()
+                }
                 if (t.isNotEmpty()) text = t
             }
             n.recycle()

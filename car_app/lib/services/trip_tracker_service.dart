@@ -47,15 +47,14 @@ class TripTrackerService {
         final savedMs = prefs.getInt(_prefLastPointMsKey) ?? 0;
         if (savedId.isNotEmpty && savedMs > 0) {
           final lastDt = DateTime.fromMillisecondsSinceEpoch(savedMs, isUtc: true);
-          if (DateTime.now().toUtc().difference(lastDt).abs() < tripSplitGap) {
-            _tripId = savedId;
-            _lastPointTime = lastDt;
-          }
+          _tripId = savedId;
+          _lastPointTime = lastDt;
         }
       } catch (_) {}
     }
     if (resetTrip || _tripId.isEmpty) {
       _tripId = 'trip_${DateTime.now().toUtc().millisecondsSinceEpoch}';
+      _lastPointTime = null;
       uploadedPointsNotifier.value = 0;
       unawaited(_persistTripState());
     }
@@ -70,6 +69,8 @@ class TripTrackerService {
           _prefLastPointMsKey,
           _lastPointTime!.millisecondsSinceEpoch,
         );
+      } else {
+        await prefs.remove(_prefLastPointMsKey);
       }
     } catch (_) {}
   }
@@ -197,24 +198,22 @@ class TripTrackerService {
         String cursorTripId = _tripId;
         DateTime? cursorLastTime = _lastPointTime;
         String? batchTripId;
-        int consumedRawCount = 0;
+        final consumedIds = <String>[];
 
         for (final item in peeked) {
-          if (item is! Map) {
-            consumedRawCount++;
-            continue;
-          }
+          if (item is! Map || item['buffer_id'] is! String) continue;
+          final bufferId = item['buffer_id'] as String;
           final norm = _normalizeLocationMap(item);
           if (norm == null) {
-            consumedRawCount++;
+            consumedIds.add(bufferId);
             continue;
           }
           final ptTime = DateTime.fromMillisecondsSinceEpoch(
             norm['_pt_time_ms'] as int,
             isUtc: true,
           );
-          if (cursorLastTime != null &&
-              ptTime.difference(cursorLastTime).abs() >= tripSplitGap) {
+          if (cursorLastTime == null ||
+              ptTime.difference(cursorLastTime) >= tripSplitGap) {
             cursorTripId = 'trip_${ptTime.millisecondsSinceEpoch}';
           }
           batchTripId ??= cursorTripId;
@@ -222,8 +221,10 @@ class TripTrackerService {
             // Stop before trip boundary so each batch maps to one trip_id
             break;
           }
-          cursorLastTime = ptTime;
-          consumedRawCount++;
+          if (cursorLastTime == null || ptTime.isAfter(cursorLastTime)) {
+            cursorLastTime = ptTime;
+          }
+          consumedIds.add(bufferId);
           validBatch.add({
             for (final e in norm.entries)
               if (e.key != '_pt_time_ms') e.key: e.value,
@@ -239,14 +240,14 @@ class TripTrackerService {
           _tripId = batchTripId;
           _lastPointTime = cursorLastTime;
           uploadedPointsNotifier.value += validBatch.length;
-          unawaited(_persistTripState());
+          await _persistTripState();
         }
 
-        if (consumedRawCount > 0) {
+        if (consumedIds.isNotEmpty) {
           try {
             await _locationChannel.invokeMethod<int>(
               'ackBufferedLocations',
-              {'count': consumedRawCount},
+              {'ids': consumedIds},
             );
           } catch (_) {
             break;
@@ -268,13 +269,15 @@ class TripTrackerService {
             pt['_pt_time_ms'] as int,
             isUtc: true,
           );
-          if (cursorLastTime != null &&
-              ptTime.difference(cursorLastTime).abs() >= tripSplitGap) {
+          if (cursorLastTime == null ||
+              ptTime.difference(cursorLastTime) >= tripSplitGap) {
             cursorTripId = 'trip_${ptTime.millisecondsSinceEpoch}';
           }
           batchTripId ??= cursorTripId;
           if (cursorTripId != batchTripId) break;
-          cursorLastTime = ptTime;
+          if (cursorLastTime == null || ptTime.isAfter(cursorLastTime)) {
+            cursorLastTime = ptTime;
+          }
           batch.add({
             for (final e in pt.entries)
               if (e.key != '_pt_time_ms') e.key: e.value,
@@ -315,13 +318,15 @@ class TripTrackerService {
     }
   }
 
+  DateTime? _lastUploadedFuelSample;
+
   Future<void> _uploadObdSnapshotIfReady() async {
-    final telemetry = CarObdService().currentTelemetry;
+    final obd = CarObdService();
+    final telemetry = obd.currentTelemetry;
     if (telemetry.status != ObdConnectionStatus.ready) return;
     // telemetry.lastUpdated is bumped every cycle by the adapter's own ATRV reading, so it
     // cannot tell whether speed/RPM are fresh. While the CAN bus is up, require recent
     // ECU data; when the car is off (bus not ready) only adapter-level fields are live.
-    final obd = CarObdService();
     final now = DateTime.now();
     const maxAge = Duration(seconds: 30);
     if (obd.canBusReady) {
@@ -331,13 +336,27 @@ class TripTrackerService {
       final lastUp = telemetry.lastUpdated;
       if (lastUp == null || now.difference(lastUp) > maxAge) return;
     }
+    final fuelSampleAt = obd.lastFuelLevelSampleAt;
+    final payload = telemetry.toJson();
+    final speedSampleAt = obd.lastVehicleSpeedAt;
+    final hasFreshSpeed = speedSampleAt != null && now.difference(speedSampleAt) <= maxAge;
+    if (!hasFreshSpeed) payload.remove('speed_kmh');
+    final hasFreshFuel = hasFreshSpeed && fuelSampleAt != null &&
+        fuelSampleAt != _lastUploadedFuelSample &&
+        DateTime.now().difference(fuelSampleAt) <= const Duration(seconds: 30) &&
+        (telemetry.speedKmh ?? double.infinity) <= 0.5;
+    if (!hasFreshFuel) {
+      payload.remove('fuel_level_liters');
+      payload.remove('fuel_level_percent');
+    }
     try {
-      await _getClient().uploadVehicleTelemetry(
+      final uploaded = await _getClient().uploadVehicleTelemetry(
         baseUrl: _baseUrl,
         token: _token,
         deviceId: _deviceId,
-        telemetry: telemetry.toJson(),
+        telemetry: payload,
       );
+      if (uploaded && hasFreshFuel) _lastUploadedFuelSample = fuelSampleAt;
     } catch (e) {
       debugPrint('[TripTracker] OBD upload deferred: $e');
     }

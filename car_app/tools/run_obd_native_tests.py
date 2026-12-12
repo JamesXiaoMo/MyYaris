@@ -35,9 +35,14 @@ java = shutil.which('java')
 assert java, 'JDK not available'
 args.output.mkdir(parents=True, exist_ok=True)
 jar = args.output.resolve() / 'obd-native-checks.jar'
-source = root / 'android/app/src/main/kotlin/com/myyaris/my_yaris/ObdTransportStore.kt'
-test = root / 'test/native/ObdTransportStoreChecks.kt'
+native = root / 'android/app/src/main/kotlin/com/myyaris/my_yaris'
+checks = root / 'test/native'
+sources = (
+    native / 'ObdTransportStore.kt', checks / 'ObdTransportStoreChecks.kt',
+    native / 'TurnArrowClassifier.kt', checks / 'TurnArrowClassifierChecks.kt',
+)
 subprocess.run([java, '-cp', ':'.join(map(str, jars)), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
                 '-no-stdlib', '-no-reflect', '-jvm-target', '17', '-classpath', ':'.join(map(str, [stdlib, *annotations])),
-                '-d', str(jar), str(source), str(test)], check=True)
+                '-d', str(jar), *map(str, sources)], check=True)
 subprocess.run([java, '-cp', ':'.join(map(str, [jar, stdlib])), 'com.myyaris.my_yaris.ObdTransportStoreChecksKt'], check=True)
+subprocess.run([java, '-cp', ':'.join(map(str, [jar, stdlib])), 'com.myyaris.my_yaris.TurnArrowClassifierChecksKt'], check=True)

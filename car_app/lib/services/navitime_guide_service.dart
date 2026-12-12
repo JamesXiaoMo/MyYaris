@@ -330,9 +330,11 @@ class NavitimeGuideService extends ChangeNotifier {
     final distCn =
         nextDestMeters != null ? '前方${formatDistanceChinese(nextDestMeters)}' : '前方';
     final place = nextDestName.isNotEmpty ? '在$nextDestName' : '';
-    final action = nextTurnDir.isNotEmpty ? nextTurnDir : '继续前行';
+    final action = nextTurnDir.isNotEmpty ? nextTurnDir : '请留意导航指示';
 
-    if (place.isNotEmpty) {
+    if (nextTurnDir.isEmpty && nextDestName.isNotEmpty) {
+      parts.add('$prefix$distCn是$nextDestName，$action');
+    } else if (place.isNotEmpty) {
       parts.add('$prefix$distCn$place$action');
     } else {
       parts.add('$prefix$distCn$action');
@@ -440,7 +442,7 @@ class NavitimeGuideService extends ChangeNotifier {
 
     final hasNextInfo = arrivalKind != null ||
         nextDestName.isNotEmpty ||
-        (nextTurnDir.isNotEmpty && nextTurnDir != '直行') ||
+        nextTurnDir.isNotEmpty ||
         laneText.isNotEmpty;
 
     if (hasNextInfo) {
@@ -469,7 +471,8 @@ class NavitimeGuideService extends ChangeNotifier {
       // 2. Passed previous intersection -> immediately announce how to go at the new next intersection
       // (plus lane guidance and two-ahead turn if available)
       final newKey = 'next_start:$_maneuverEpoch:$maneuverId';
-      if (!_announcedKeys.contains(newKey)) {
+      final hasManeuver = arrivalKind != null || nextTurnDir.isNotEmpty;
+      if (hasManeuver && !_announcedKeys.contains(newKey)) {
         if (_canAnnounceNow(minGap: const Duration(seconds: 5))) {
           _rememberKey(newKey);
           final text = buildNextManeuverPrompt(
@@ -493,8 +496,8 @@ class NavitimeGuideService extends ChangeNotifier {
       if (nextDestMeters != null && nextDestMeters <= finalMeters) {
         final nearKey = arrivalKind != null
             ? 'next_near:$_maneuverEpoch:$maneuverId'
-            : 'next_near:$_maneuverEpoch:$maneuverId:$laneText';
-        if (!_announcedKeys.contains(nearKey) &&
+            : 'next_near:$_maneuverEpoch:$maneuverId:${hasManeuver ? 'turn' : 'lane'}:$laneText';
+        if ((hasManeuver || laneText.isNotEmpty) && !_announcedKeys.contains(nearKey) &&
             _canAnnounceNow(minGap: const Duration(seconds: 10))) {
           _rememberKey(nearKey);
           final text = buildNextManeuverPrompt(

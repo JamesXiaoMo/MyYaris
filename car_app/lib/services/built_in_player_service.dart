@@ -69,9 +69,9 @@ class BuiltInPlayerService {
   Future<void> _applyMusicVolume() async {
     final double target;
     if (_voiceDuckActive) {
-      target = (_currentVolume * 0.30).clamp(0.06, 0.30);
+      target = _currentVolume * 0.30;
     } else if (_osFocusDucked) {
-      target = (_currentVolume * 0.55).clamp(0.08, 1.0);
+      target = _currentVolume * 0.55;
     } else {
       target = _currentVolume;
     }
@@ -370,9 +370,10 @@ class BuiltInPlayerService {
     final queueCtrl = CarMusicQueueController();
     if (queueCtrl.tracks.isNotEmpty) {
       final online = CarMusicSyncService().isHealthyNotifier.value;
-      final nextTrack = online
+      final cachedCurrent = MusicCacheService().getCachedFile(queueCtrl.currentTrack?.songId ?? 0);
+      final nextTrack = online || cachedCurrent == null
           ? await queueCtrl.nextTrackForPlayback()
-          : (queueCtrl.getNextCachedTrack() ?? await queueCtrl.nextTrackForPlayback());
+          : (queueCtrl.appliedMode == PlaybackMode.singleLoop ? queueCtrl.currentTrack : queueCtrl.getNextCachedTrack());
       if (nextTrack == null) {
         debugPrint('[BuiltInPlayer] No next track available. Stopping player.');
         await stop();
@@ -497,6 +498,7 @@ class BuiltInPlayerService {
             songId: track.songId,
             fullStreamUrl: fullStreamUrl,
             token: token,
+            fallbackDns: CarMusicSyncService().fallbackDns,
           );
         }
         // Always cache cover art & LRC lyrics in background so offline artwork & 唱歌模式 work instantly

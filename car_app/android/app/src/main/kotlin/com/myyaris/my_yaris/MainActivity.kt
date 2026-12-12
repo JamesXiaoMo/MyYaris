@@ -837,16 +837,21 @@ class MainActivity : AudioServiceActivity() {
                     stopNativeLocationTracking()
                     result.success(true)
                 }
-                "drainBufferedLocations" -> {
-                    result.success(KeepAliveService.drainBufferedPoints(this))
-                }
                 "peekBufferedLocations" -> {
-                    val maxCount = call.argument<Int>("maxCount") ?: 120
-                    result.success(KeepAliveService.peekBufferedPoints(this, maxCount))
+                    val maxCount = call.argument<Int>("maxCount") ?: 100
+                    try {
+                        result.success(KeepAliveService.peekBufferedPoints(this, maxCount))
+                    } catch (e: Exception) {
+                        result.error("LOCATION_BUFFER_READ", e.message, null)
+                    }
                 }
                 "ackBufferedLocations" -> {
-                    val count = call.argument<Int>("count") ?: 0
-                    result.success(KeepAliveService.ackBufferedPoints(this, count))
+                    val ids = call.argument<List<String>>("ids").orEmpty()
+                    try {
+                        result.success(KeepAliveService.ackBufferedPoints(this, ids))
+                    } catch (e: Exception) {
+                        result.error("LOCATION_BUFFER_ACK", e.message, null)
+                    }
                 }
                 "getLatestLocation" -> {
                     if (!hasLocationPermission()) {
@@ -870,6 +875,7 @@ class MainActivity : AudioServiceActivity() {
                         ))
                     }
                 }
+
                 else -> result.notImplemented()
             }
         }

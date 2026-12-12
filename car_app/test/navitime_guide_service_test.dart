@@ -113,7 +113,7 @@ void main() {
     expect(nearPrompt, '即将到达目的地，请注意靠边。');
     expect(nearPrompt.contains('直行'), isFalse);
 
-    // Empty turn direction should say 继续前行 rather than hallucinating 直行
+    // An unreadable direction must not imply straight ahead
     final unknownTurn = NavitimeGuideService.buildNextManeuverPrompt(
       nextDestName: '白子',
       nextDestMeters: 300,
@@ -124,6 +124,6 @@ void main() {
       traffic: 'smooth',
       isPassedNewIntersection: false,
     );
-    expect(unknownTurn, '前方300米在白子继续前行。');
+    expect(unknownTurn, '前方300米是白子，请留意导航指示。');
   });
 }

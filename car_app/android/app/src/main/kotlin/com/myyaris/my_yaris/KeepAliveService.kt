@@ -18,9 +18,13 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.AtomicFile
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -52,108 +56,76 @@ class KeepAliveService : Service() {
             context.stopService(intent)
         }
 
-        fun drainBufferedPoints(context: Context, maxCount: Int = 200): List<Map<String, Any?>> {
-            synchronized(bufferLock) {
-                val file = File(context.filesDir, BUFFER_FILE_NAME)
-                if (!file.exists()) return emptyList()
-                val lines = try {
-                    file.readLines().filter { it.isNotBlank() }
-                } catch (_: Exception) {
-                    return emptyList()
+        private fun recordId(line: String): String =
+            android.util.Base64.encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(line.toByteArray()),
+                android.util.Base64.NO_WRAP,
+            )
+
+        private fun readBuffer(file: File): List<String> =
+            try {
+                AtomicFile(file).openRead().bufferedReader().use { reader ->
+                    reader.readLines().filter { it.isNotBlank() }
                 }
-                if (lines.isEmpty()) return emptyList()
+            } catch (_: java.io.FileNotFoundException) {
+                emptyList()
+            }
 
-                val takeCount = minOf(maxCount, lines.size)
-                val taken = lines.subList(0, takeCount)
-                val remaining = if (takeCount < lines.size) lines.subList(takeCount, lines.size) else emptyList()
-                try {
-                    if (remaining.isEmpty()) {
-                        file.delete()
-                    } else {
-                        file.writeText(remaining.joinToString("\n") + "\n")
-                    }
-                } catch (_: Exception) {}
+        private fun replaceBuffer(file: File, lines: List<String>) {
+            val atomic = AtomicFile(file)
+            val stream = atomic.startWrite()
+            try {
+                for (line in lines) {
+                    stream.write(line.toByteArray())
+                    stream.write(10)
+                }
+                atomic.finishWrite(stream)
+            } catch (e: Exception) {
+                atomic.failWrite(stream)
+                throw e
+            }
+        }
 
-                val result = ArrayList<Map<String, Any?>>(taken.size)
-                for (line in taken) {
+        fun peekBufferedPoints(context: Context, maxCount: Int): List<Map<String, Any?>> =
+            synchronized(bufferLock) {
+                readBuffer(File(context.filesDir, BUFFER_FILE_NAME)).take(maxCount.coerceIn(0, 200)).map { line ->
+                    val entry = mutableMapOf<String, Any?>("buffer_id" to recordId(line))
                     try {
                         val obj = JSONObject(line)
-                        val map = HashMap<String, Any?>()
-                        map["latitude"] = obj.getDouble("latitude")
-                        map["longitude"] = obj.getDouble("longitude")
-                        map["speed_kmh"] = if (obj.isNull("speed_kmh")) null else obj.getDouble("speed_kmh")
-                        map["accuracy_m"] = if (obj.isNull("accuracy_m")) null else obj.getDouble("accuracy_m")
-                        map["timestamp_ms"] = obj.getLong("timestamp_ms")
-                        map["provider"] = obj.optString("provider", "gps")
-                        result.add(map)
-                    } catch (_: Exception) {}
-                }
-                return result
-            }
-        }
-
-        /** Non-destructive read of oldest buffered GPS points (safe across crashes/offline). */
-        fun peekBufferedPoints(context: Context, maxCount: Int = 120): List<Map<String, Any?>> {
-            synchronized(bufferLock) {
-                val file = File(context.filesDir, BUFFER_FILE_NAME)
-                if (!file.exists()) return emptyList()
-                val lines = try {
-                    file.readLines().filter { it.isNotBlank() }
-                } catch (_: Exception) {
-                    return emptyList()
-                }
-                if (lines.isEmpty()) return emptyList()
-                val takeCount = minOf(maxCount, lines.size)
-                val taken = lines.subList(0, takeCount)
-                val result = ArrayList<Map<String, Any?>>(taken.size)
-                for (line in taken) {
-                    try {
-                        val obj = JSONObject(line)
-                        val map = HashMap<String, Any?>()
-                        map["latitude"] = obj.getDouble("latitude")
-                        map["longitude"] = obj.getDouble("longitude")
-                        map["speed_kmh"] = if (obj.isNull("speed_kmh")) null else obj.getDouble("speed_kmh")
-                        map["accuracy_m"] = if (obj.isNull("accuracy_m")) null else obj.getDouble("accuracy_m")
-                        map["timestamp_ms"] = obj.getLong("timestamp_ms")
-                        map["provider"] = obj.optString("provider", "gps")
-                        result.add(map)
-                    } catch (_: Exception) {}
-                }
-                return result
-            }
-        }
-
-        /** Removes the oldest [count] buffered lines ONLY after HTTP upload succeeds. */
-        fun ackBufferedPoints(context: Context, count: Int): Int {
-            if (count <= 0) return 0
-            synchronized(bufferLock) {
-                val file = File(context.filesDir, BUFFER_FILE_NAME)
-                if (!file.exists()) return 0
-                val lines = try {
-                    file.readLines().filter { it.isNotBlank() }
-                } catch (_: Exception) {
-                    return 0
-                }
-                if (lines.isEmpty()) return 0
-                val drop = minOf(count, lines.size)
-                val remaining = if (drop < lines.size) lines.subList(drop, lines.size) else emptyList()
-                try {
-                    if (remaining.isEmpty()) {
-                        file.delete()
-                    } else {
-                        file.writeText(remaining.joinToString("\n") + "\n")
+                        entry["latitude"] = obj.getDouble("latitude")
+                        entry["longitude"] = obj.getDouble("longitude")
+                        entry["speed_kmh"] = obj.optDouble("speed_kmh").takeIf { it.isFinite() }
+                        entry["accuracy_m"] = obj.optDouble("accuracy_m").takeIf { it.isFinite() }
+                        entry["timestamp_ms"] = obj.getLong("timestamp_ms")
+                    } catch (_: Exception) {
+                        return@map mapOf("buffer_id" to entry.getValue("buffer_id"))
                     }
-                } catch (_: Exception) {}
-                return drop
+                    entry
+                }
             }
-        }
+
+        fun ackBufferedPoints(context: Context, ids: List<String>): Int =
+            synchronized(bufferLock) {
+                if (ids.isEmpty()) return@synchronized 0
+                val file = File(context.filesDir, BUFFER_FILE_NAME)
+                val lines = readBuffer(file)
+                val pending = ids.groupingBy { it }.eachCount().toMutableMap()
+                val remaining = lines.filter { line ->
+                    val id = recordId(line)
+                    val count = pending[id] ?: 0
+                    if (count > 0) pending[id] = count - 1
+                    count == 0
+                }
+                if (remaining.size != lines.size) replaceBuffer(file, remaining)
+                lines.size - remaining.size
+            }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var locationManager: LocationManager? = null
     private var locationListener: LocationListener? = null
     private var samplerExecutor: ScheduledExecutorService? = null
-    private var lastRecordedWallMs: Long = 0L
+    private var lastRecordedSampleElapsedNanos: Long = 0L
     private var lastRecordedElapsedNanos: Long = 0L
     private var lastRecordedLocation: Location? = null
 
@@ -213,7 +185,11 @@ class KeepAliveService : Service() {
 
     private fun isBetterLocation(candidate: Location, current: Location?): Boolean {
         if (current == null) return true
-        val timeDelta = candidate.time - current.time
+        val timeDelta = if (candidate.elapsedRealtimeNanos > 0 && current.elapsedRealtimeNanos > 0) {
+            (candidate.elapsedRealtimeNanos - current.elapsedRealtimeNanos) / 1_000_000L
+        } else {
+            candidate.time - current.time
+        }
         val isGps = candidate.provider == LocationManager.GPS_PROVIDER
         val curIsGps = current.provider == LocationManager.GPS_PROVIDER
         // Never let a coarse network fix overwrite a fresh GPS fix (< 20s old)
@@ -223,7 +199,7 @@ class KeepAliveService : Service() {
         if (timeDelta > 15_000L) return true
         if (timeDelta < -15_000L) return false
         if (isGps && !curIsGps) return true
-        return candidate.time >= current.time
+        return timeDelta >= 0
     }
 
     private fun startNativeGpsSampler() {
@@ -312,20 +288,17 @@ class KeepAliveService : Service() {
         }
 
         val prevLoc = lastRecordedLocation
-        val elapsedMs = nowMs - lastRecordedWallMs
+        val elapsedMs = (nowElapsedNanos - lastRecordedSampleElapsedNanos) / 1_000_000L
         val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6).toDouble() else null
         val movedMeters = if (prevLoc != null) loc.distanceTo(prevLoc).toDouble() else 999.0
         val isMoving = (speedKmh != null && speedKmh >= 1.0) || movedMeters >= 3.0
 
         // While stationary, throttle recording to every 30s to avoid redundant points
         if (!isMoving && prevLoc != null && elapsedMs < 30_000L) return
-        if (elapsedMs < 1_800L) return
-
-        lastRecordedWallMs = nowMs
-        if (fixElapsedNanos > 0L) lastRecordedElapsedNanos = fixElapsedNanos
-        lastRecordedLocation = loc
+        if (prevLoc != null && elapsedMs < 1_800L) return
 
         val obj = JSONObject().apply {
+            put("id", UUID.randomUUID().toString())
             put("latitude", loc.latitude)
             put("longitude", loc.longitude)
             put("speed_kmh", speedKmh ?: JSONObject.NULL)
@@ -337,12 +310,20 @@ class KeepAliveService : Service() {
         synchronized(bufferLock) {
             val file = File(filesDir, BUFFER_FILE_NAME)
             try {
-                file.appendText(obj.toString() + "\n")
+                RandomAccessFile(file, "rw").use { buffer ->
+                    if (buffer.length() > 0) {
+                        buffer.seek(buffer.length() - 1)
+                        if (buffer.read() != 10) buffer.write(10)
+                    }
+                    buffer.write((obj.toString() + "\n").toByteArray())
+                }
+                lastRecordedSampleElapsedNanos = nowElapsedNanos
+                if (fixElapsedNanos > 0L) lastRecordedElapsedNanos = fixElapsedNanos
+                lastRecordedLocation = loc
                 if (file.length() > 960_000L) {
-                    val lines = file.readLines().filter { it.isNotBlank() }
+                    val lines = readBuffer(file)
                     if (lines.size > MAX_BUFFERED_LINES) {
-                        val trimmed = lines.subList(lines.size - MAX_BUFFERED_LINES, lines.size)
-                        file.writeText(trimmed.joinToString("\n") + "\n")
+                        replaceBuffer(file, lines.takeLast(MAX_BUFFERED_LINES))
                     }
                 }
             } catch (_: Exception) {}

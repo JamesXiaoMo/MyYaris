@@ -12,6 +12,7 @@ import 'package:my_yaris/services/built_in_player_service.dart';
 import 'package:my_yaris/services/car_music_queue_controller.dart';
 import 'package:my_yaris/services/car_music_sync_service.dart';
 import 'package:my_yaris/services/in_app_audio_stream_proxy.dart';
+import 'package:my_yaris/services/music_cache_service.dart';
 import 'car_music_queue_controller_test.dart' as support;
 
 class NativeTestHttpOverrides extends HttpOverrides {}
@@ -346,6 +347,29 @@ void main() {
       expect(payload['batch_index'], 1);
       expect(response['queue_version'], 22);
     } finally { client.close(); await server.close(force: true); }
+  });
+
+  test('offline list selection plays cached track without fetching the queue', () async {
+    var reads = 0;
+    start(support.FakeBackendClient(onFetchQueue: (_, query) {
+      reads++;
+      return page(query, count: 3);
+    }));
+    expect(await ctrl.loadFullFavoriteQueue(), true);
+    final queueReads = reads;
+    final cache = await Directory.systemTemp.createTemp('myyaris-offline-selection');
+    addTearDown(() => cache.delete(recursive: true));
+    final bytes = List<int>.filled(16384, 0)..setAll(0, [0x49, 0x44, 0x33, 4]);
+    await File('${cache.path}/song_1001.audio').writeAsBytes(bytes);
+    await MusicCacheService().init(overrideDir: cache);
+    expect(sync.isHealthyNotifier.value, false);
+
+    await engine.selectTrack(1);
+    expect(reads, queueReads);
+    expect(ctrl.currentIndex, 1);
+    expect(engine.activeRemoteTrack?.id, 'netease_1001');
+    expect(engine.activeRemoteTrack?.isLocal, true);
+    expect(ctrl.getNextCachedTrack(), isNull);
   });
 
 }
